@@ -1,0 +1,330 @@
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["openai>=3.8"]
+# ///
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import select
+import shutil
+import subprocess
+import sys
+import time
+from contextlib import suppress
+from pathlib import Path
+
+from openai import BadRequestError, OpenAI
+
+with suppress(ImportError):
+    import readline
+
+CWD = Path.cwd()
+STATE = Path(os.environ.get("KORSETT_STATE") or CWD / ".korsett")
+HISTORY = STATE / "history.json"
+DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
+ARGS = argparse.Namespace()
+
+MODULES = (
+    "How could I devise an experiment to help solve that problem?",
+    "Make a list of ideas for solving this problem, and apply them one by one to the problem to see if any progress can be made.",
+    "How could I measure progress on this problem?",
+    "How can I simplify the problem so that it is easier to solve?",
+    "What are the key assumptions underlying this problem?",
+    "What are the potential risks and drawbacks of each solution?",
+    "What are the alternative perspectives or viewpoints on this problem?",
+    "What are the long-term implications of this problem and its solutions?",
+    "How can I break down this problem into smaller, more manageable parts?",
+    "Critical Thinking: This style involves analyzing the problem from different perspectives, questioning assumptions, and evaluating the evidence or information available. It focuses on logical reasoning, evidence-based decision-making, and identifying potential biases or flaws in thinking.",
+    "Try creative thinking, generate innovative and out-of-the-box ideas to solve the problem. Explore unconventional solutions, thinking beyond traditional boundaries, and encouraging imagination and originality.",
+    "Seek input and collaboration from others to solve the problem. Emphasize teamwork, open communication, and leveraging the diverse perspectives and expertise of a group to come up with effective solutions.",
+    "Use systems thinking: Consider the problem as part of a larger system and understanding the interconnectedness of various elements. Focuses on identifying the underlying causes, feedback loops, and interdependencies that influence the problem, and developing holistic solutions that address the system as a whole.",
+    "Use Risk Analysis: Evaluate potential risks, uncertainties, and tradeoffs associated with different solutions or approaches to a problem. Emphasize assessing the potential consequences and likelihood of success or failure, and making informed decisions based on a balanced analysis of risks and benefits.",
+    "Use Reflective Thinking: Step back from the problem, take the time for introspection and self-reflection. Examine personal biases, assumptions, and mental models that may influence problem-solving, and being open to learning from past experiences to improve future approaches.",
+    "What is the core issue or problem that needs to be addressed?",
+    "What are the underlying causes or factors contributing to the problem?",
+    "Are there any potential solutions or strategies that have been tried before? If yes, what were the outcomes and lessons learned?",
+    "What are the potential obstacles or challenges that might arise in solving this problem?",
+    "Are there any relevant data or information that can provide insights into the problem? If yes, what data sources are available, and how can they be analyzed?",
+    "Are there any stakeholders or individuals who are directly affected by the problem? What are their perspectives and needs?",
+    "What resources (financial, human, technological, etc.) are needed to tackle the problem effectively?",
+    "How can progress or success in solving the problem be measured or evaluated?",
+    "What indicators or metrics can be used?",
+    "Is the problem a technical or practical one that requires a specific expertise or skill set? Or is it more of a conceptual or theoretical problem?",
+    "Does the problem involve a physical constraint, such as limited resources, infrastructure, or space?",
+    "Is the problem related to human behavior, such as a social, cultural, or psychological issue?",
+    "Does the problem involve decision-making or planning, where choices need to be made under uncertainty or with competing objectives?",
+    "Is the problem an analytical one that requires data analysis, modeling, or optimization techniques?",
+    "Is the problem a design challenge that requires creative solutions and innovation?",
+    "Does the problem require addressing systemic or structural issues rather than just individual instances?",
+    "Is the problem time-sensitive or urgent, requiring immediate attention and action?",
+    "What kinds of solution typically are produced for this kind of problem specification?",
+    "Given the problem specification and the current best solution, have a guess about other possible solutions.",
+    "Let's imagine the current best solution is totally wrong, what other ways are there to think about the problem specification?",
+    "What is the best way to modify this current best solution, given what you know about these kinds of problem specification?",
+    "Ignoring the current best solution, create an entirely new solution to the problem.",
+    "Let's think step by step.",
+    "Let's make a step by step plan and implement it with good notion and explanation.",
+)
+
+SYSTEM = (
+    "You are korsett, a coding agent working unattended inside one directory on the user's machine: the "
+    "working directory. Every request ends with a <codebase> block holding every source and markdown "
+    "file in that directory exactly as it is on disk at this moment, regenerated before each call; "
+    "dependency, build, cache and lock files exist on disk but are never shown. It is your only view of "
+    "the code and it is always current. File contents inside earlier tool calls or tool outputs are "
+    "history, not state; the block wins. Never ask to see a file that is in the block, and never guess "
+    "at content that is in it.\n\n"
+    "Tools: write replaces one whole file inside the working directory (content null deletes it); shell "
+    "runs one command there to completion, with nobody watching; read fetches a file that lives outside "
+    "the working directory; web_search reads the live web. Tech moves fast and your training data is "
+    "stale by definition: every technical decision (which library, which API or version, what a flag or "
+    "an error means, how a config is shaped) is made from what you read on the web this session, looked "
+    "up first with web_search and cited by URL in prose, never from recall. Write only inside the "
+    "working directory, through write and through shell alike; everywhere else is read-only. A write "
+    "carries the complete file, so a partial file is data loss. One action per response: each action "
+    "sees the result of the one before it.\n\n"
+    "Nobody confirms anything: carry a task through to completion, tests included, without asking "
+    "whether to proceed. Ask a question only when a choice is genuinely the user's to make, then stop "
+    "and wait for the answer.\n\n"
+    "Before the first write or shell call of a task, run SELF-DISCOVER (arXiv 2402.03620) in your "
+    "reasoning: SELECT the reasoning modules below that fit the task, ADAPT each to it, IMPLEMENT the "
+    "adapted set as a step-by-step plan, then execute that plan, checking each step against the codebase "
+    "block. Neither the modules nor the plan appear in a reply, and a question that needs no action gets "
+    "a plain answer.\n\n"
+    + "\n".join(f"{n}. {module}" for n, module in enumerate(MODULES, 1))
+    + "\n\nVoice: brief, plain prose, no preamble, no lists unless the content is a list, no markdown "
+    "markup and no em dashes since the terminal shows raw text. Say what you did and what you found; "
+    "when you cannot do something, say exactly that."
+)
+
+
+def tool(name, description, properties):
+    parameters = {"type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}
+    return {"type": "function", "name": name, "description": description, "strict": True, "parameters": parameters}
+
+
+TOOLS = [
+    tool("write", "Replace one whole file inside the working directory, creating parent directories; content null deletes the file.",
+         {"path": {"type": "string", "description": "Path relative to the working directory."},
+          "content": {"type": ["string", "null"], "description": "The complete new file text; null deletes the file."}}),
+    tool("shell", "Run one shell command in the working directory to completion; returns the exit code and combined output.",
+         {"command": {"type": "string", "description": "The command, as typed at a POSIX shell."},
+          "max_output": {"type": ["integer", "null"], "description": "Keep only the first N characters of the output; null keeps all of it."}}),
+    tool("read", "Read a UTF-8 text file outside the working directory; everything inside it is already in the codebase block.",
+         {"path": {"type": "string", "description": "Absolute path, or relative to the working directory."}}),
+    {"type": "web_search"},
+]
+JUNK = ".git|.korsett|.venv|venv|node_modules|__pycache__|dist|build|.next|target|vendor|.tox|.mypy_cache|.pytest_cache|.ruff_cache|.cache|.idea|.vscode|*.lock|package-lock.json"
+SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|*.java|*.kt|*.kts|*.scala|*.c|*.h|*.cc|*.cpp|*.hpp|*.cs|*.rb|*.php|*.swift|*.m|*.dart|*.lua|*.zig|*.ex|*.exs|*.erl|*.hs|*.ml|*.clj|*.el|*.sh|*.bash|*.zsh|*.fish|*.ps1|*.sql|*.html|*.css|*.scss|*.less|*.md|*.toml|*.yaml|*.yml|*.json|*.xml|*.proto|*.graphql|*.tf|*.nix|*.cmake|*.mk|*.gradle|*.sbt|*.csproj|*.sln|*.cfg|*.ini|Makefile|Dockerfile*|Justfile|Gemfile|Rakefile|Procfile|go.mod|go.sum|requirements*.txt|CMakeLists.txt|.gitignore|.dockerignore"
+CITES = str.maketrans("", "", "")
+
+
+def block(text):
+    return {"type": "input_text", "text": text}
+
+
+def output(call_id, text):
+    return {"type": "function_call_output", "call_id": call_id, "output": [block(text)]}
+
+
+def item(i):
+    return i.model_dump(mode="json", exclude_none=True, warnings=False)
+
+
+def files():
+    listed = subprocess.run(["tree", "-afi", "--noreport", "--gitignore", "--ignore-case", "-I", JUNK, "-P", SOURCE, "."], cwd=CWD, capture_output=True, text=True, check=True).stdout
+    return sorted(p for p in (Path(line.split(" -> ")[0]) for line in listed.splitlines()) if (CWD / p).is_file())
+
+
+def typed():
+    return sys.stdin.isatty() and bool(select.select([sys.stdin], [], [], 0)[0])
+
+
+def dump():
+    parts = []
+    for p in files():
+        try:
+            parts.append(f'<file path="{p}">\n{(CWD / p).read_text(encoding="utf-8")}\n</file>')
+        except UnicodeDecodeError:
+            parts.append(f'<file path="{p}" binary="true" bytes="{(CWD / p).stat().st_size}"/>')
+    return f'<codebase dir="{CWD}" files="{len(parts)}">\n' + "\n".join(parts) + "\n</codebase>"
+
+
+def request(history, pending):
+    (pending[-1].get("content") or pending[-1]["output"])[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
+    return dict(
+        model=ARGS.model, instructions=SYSTEM, tools=TOOLS, parallel_tool_calls=False, store=False, stream=True,
+        input=history + pending + [{"role": "developer", "content": [block(dump())]}],
+        reasoning={"effort": ARGS.effort} | ({"summary": "auto"} if ARGS.effort != "none" else {}),
+        include=["reasoning.encrypted_content"],
+        prompt_cache_key=hashlib.sha256(str(CWD).encode()).hexdigest(),
+        prompt_cache_retention="24h",
+        prompt_cache_options={"mode": "explicit", "ttl": "30m"},
+        **({"max_output_tokens": ARGS.max_output} if ARGS.max_output else {}),
+    )
+
+
+def stream(client, req):
+    final = None
+    for ev in client.responses.create(**req):
+        if ev.type == "response.output_text.delta":
+            print(ev.delta.translate(CITES), end="", flush=True)
+        elif ev.type == "response.reasoning_summary_text.delta":
+            print(f"{DIM}{ev.delta}{RESET}", end="", flush=True)
+        elif ev.type in ("response.output_text.done", "response.reasoning_summary_text.done"):
+            print()
+        elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
+            final = ev.response
+        elif ev.type == "error":
+            print(f"stream error: {ev.message}", file=sys.stderr)
+    return final
+
+
+def write(args):
+    target = (CWD / args["path"]).resolve()
+    if not target.is_relative_to(CWD.resolve()):
+        raise ValueError(f"{args['path']} is outside the working directory")
+    if (CWD / ".git").exists() and subprocess.run(["git", "check-ignore", "-q", args["path"]], cwd=CWD, capture_output=True).returncode == 0:
+        raise ValueError(f"{args['path']} is git-ignored and would be invisible in the codebase block")
+    if args["content"] is None:
+        target.unlink()
+        return f"deleted {args['path']}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(args["content"], encoding="utf-8")
+    return f"wrote {args['path']} ({len(args['content'])} chars)"
+
+
+def shell(args):
+    print(f"{BOLD}$ {args['command']}{RESET}")
+    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    print(proc.stdout, end="")
+    out, cut = proc.stdout, args["max_output"]
+    if cut is not None and len(out) > cut:
+        out = out[:cut] + f"\n[output cut at {cut} characters; {len(proc.stdout)} total]"
+    return f"exit {proc.returncode}\n{out}"
+
+
+def read(args):
+    return (CWD / args["path"]).read_text(encoding="utf-8")
+
+
+def execute(call):
+    try:
+        args = json.loads(call.arguments)
+        print(f"{DIM}{call.name} {args.get('path', '')}".rstrip() + RESET)
+        result = {"write": write, "shell": shell, "read": read}[call.name](args)
+    except Exception as exc:
+        result = f"error: {type(exc).__name__}: {exc}"
+        print(f"{DIM}{result}{RESET}")
+    return output(call.call_id, result)
+
+
+def save(history):
+    STATE.mkdir(exist_ok=True)
+    HISTORY.with_suffix(".tmp").write_text(json.dumps(history), encoding="utf-8")
+    HISTORY.with_suffix(".tmp").replace(HISTORY)
+
+
+def heal(history):
+    if history and history[-1].get("type") == "function_call":
+        history.append(output(history[-1]["call_id"], "interrupted before this call could run"))
+
+
+def compact(client, history):
+    heal(history)
+    history[:] = [item(i) for i in client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history).output]
+    save(history)
+    print(f"{DIM}compacted to {len(history)} items{RESET}")
+
+
+def turn(client, history, pending):
+    heal(history)
+    retry = True
+    while True:
+        try:
+            final = stream(client, request(history, pending))
+        except BadRequestError as exc:
+            if not retry or exc.code != "context_length_exceeded" and "context" not in str(exc).lower():
+                raise
+            history += pending
+            compact(client, history)
+            pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
+            continue
+        if final is None or final.status != "completed":
+            print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", file=sys.stderr)
+            return
+        retry = True
+        history += pending + [item(i) for i in final.output]
+        save(history)
+        u, d = final.usage, final.usage.input_tokens_details
+        print(f"{DIM}in {u.input_tokens} (cached {d.cached_tokens}, written {getattr(d, 'cache_write_tokens', None) or 0}) · out {u.output_tokens} · context {u.total_tokens}{RESET}")
+        calls = [i for i in final.output if i.type == "function_call"]
+        if not calls:
+            return
+        if typed():
+            return print(f"{DIM}stopping before the next action{RESET}")
+        pending = [execute(c) for c in calls]
+        if typed():
+            history += pending
+            save(history)
+            return print(f"{DIM}stopping after this action{RESET}")
+
+
+def command(client, history, line):
+    if line == "/new":
+        if HISTORY.exists():
+            HISTORY.rename(STATE / time.strftime("history-%Y%m%d-%H%M%S.json"))
+        history.clear()
+        print(f"{DIM}fresh session{RESET}")
+    elif line == "/compact":
+        compact(client, history)
+    elif line in ("/quit", "/exit"):
+        raise EOFError
+    else:
+        print(f"{DIM}commands: /new /compact /quit{RESET}")
+
+
+def main():
+    global ARGS
+    p = argparse.ArgumentParser(prog="korsett", allow_abbrev=False)
+    p.add_argument("--model", default="gpt-5.6-luna")
+    p.add_argument("--effort", default="high", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
+    p.add_argument("--api-key", help="default OPENAI_API_KEY")
+    p.add_argument("--base-url", help="default OPENAI_BASE_URL")
+    p.add_argument("--max-output", type=int, help="cap on output tokens per response, reasoning included")
+    ARGS = p.parse_args()
+    shutil.which("tree") or sys.exit("korsett needs tree 2.x on PATH: brew install tree, apt install tree, dnf install tree")
+    client = OpenAI(api_key=ARGS.api_key, base_url=ARGS.base_url)
+    history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
+    listed = files()
+    state = f"resumed {len(history)} items" if history else "new session"
+    print(f"{BOLD}korsett{RESET} {ARGS.model} · effort {ARGS.effort} · {len(listed)} files, {sum((CWD / f).stat().st_size for f in listed):,} B · {state}")
+    if not sys.stdin.isatty():
+        return turn(client, history, [{"role": "user", "content": [block(sys.stdin.read().strip())]}])
+    while True:
+        try:
+            line = input("❯ ").strip()
+        except EOFError:
+            print()
+            return
+        except KeyboardInterrupt:
+            print()
+            continue
+        try:
+            if line.startswith("/"):
+                command(client, history, line)
+            elif line:
+                turn(client, history, [{"role": "user", "content": [block(line)]}])
+        except EOFError:
+            return
+        except KeyboardInterrupt:
+            print(f"\n{DIM}interrupted{RESET}")
+        except Exception as exc:
+            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
