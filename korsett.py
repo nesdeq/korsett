@@ -25,6 +25,7 @@ from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
 from rich.syntax import Syntax
+from rich.text import Text
 
 CWD = Path.cwd()
 STATE = Path(os.environ.get("KORSETT_STATE") or CWD / ".korsett")
@@ -192,7 +193,7 @@ def stream(client, req):
             spin.stop()
             text += ev.delta.translate(CITES)
             if live is None:
-                live = Live(Markdown(text, code_theme="ansi_dark"), console=console, refresh_per_second=8, vertical_overflow="visible")
+                live = Live(Markdown(text, code_theme="ansi_dark"), console=console, refresh_per_second=8)
                 live.start()
             else:
                 live.update(Markdown(text, code_theme="ansi_dark"))
@@ -209,8 +210,10 @@ def stream(client, req):
             console.print()
         elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
             spin.update("searching the web")
+        elif ev.type == "response.web_search_call.completed":
+            spin.update("thinking")
         elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
-            spin.stop()
+            spin.update({"write": "writing", "shell": "running", "read": "reading"}.get(ev.item.name, ev.item.name))
         elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
             final = ev.response
         elif ev.type == "error":
@@ -254,8 +257,8 @@ def read(args):
 def execute(call):
     try:
         args = json.loads(call.arguments)
-        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + (args.get("path") or args.get("command") or "")
-        with console.status(label.strip(), spinner="dots"):
+        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + (args.get("path") or args.get("command") or "").splitlines()[0]
+        with console.status(Text(label, no_wrap=True, overflow="ellipsis"), spinner="dots"):
             result = {"write": write, "shell": shell, "read": read}[call.name](args)
     except Exception as exc:
         result = f"error: {type(exc).__name__}: {exc}"
