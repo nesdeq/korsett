@@ -135,10 +135,6 @@ def dim(text):
     console.print(text, style="dim", markup=False, highlight=False, soft_wrap=not console.is_terminal)
 
 
-def status(text):
-    console.print(f"▸ {text}", style="cyan", markup=False, highlight=False, soft_wrap=not console.is_terminal)
-
-
 def block(text):
     return {"type": "input_text", "text": text}
 
@@ -211,6 +207,8 @@ def stream(client, req):
             console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
         elif ev.type == "response.reasoning_summary_text.done":
             console.print()
+        elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
+            spin.update("searching the web")
         elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
             spin.stop()
         elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
@@ -229,34 +227,22 @@ def write(args):
         raise ValueError(f"{args['path']} is outside the working directory")
     if (CWD / ".git").exists() and subprocess.run(["git", "check-ignore", "-q", args["path"]], cwd=CWD, capture_output=True).returncode == 0:
         raise ValueError(f"{args['path']} is git-ignored and would be invisible in the codebase block")
-    old = target.read_text(encoding="utf-8") if target.is_file() else None
+    old = target.read_text(encoding="utf-8") if target.is_file() else ""
+    new = args["content"] or ""
     if args["content"] is None:
         target.unlink()
-        return f"deleted {args['path']}"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(args["content"], encoding="utf-8")
-    if old is None:
-        console.print(Syntax(args["content"], Syntax.guess_lexer(args["path"], args["content"]), theme="ansi_dark", background_color="default", word_wrap=True))
     else:
-        lines = lambda text: (text if text.endswith("\n") else text + "\n").splitlines(True)  # noqa: E731
-        diff = "".join(difflib.unified_diff(lines(old), lines(args["content"]), f"a/{args['path']}", f"b/{args['path']}"))
-        console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
-    return f"wrote {args['path']} ({len(args['content'])} chars)"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(new, encoding="utf-8")
+    lines = lambda text: (text if text.endswith("\n") or not text else text + "\n").splitlines(True)  # noqa: E731
+    diff = "".join(difflib.unified_diff(lines(old), lines(new), f"a/{args['path']}", f"b/{args['path']}"))
+    console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
+    return f"deleted {args['path']}" if args["content"] is None else f"wrote {args['path']} ({len(new)} chars)"
 
 
 def shell(args):
-    proc = subprocess.Popen(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    lines = []
-    try:
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            lines.append(line)
-        proc.wait()
-    except KeyboardInterrupt:
-        proc.kill()
-        raise
-    total, cut = "".join(lines), args["max_output"]
+    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    total, cut = proc.stdout, args["max_output"]
     out = total[:cut] + f"\n[output cut at {cut} characters; {len(total)} total]" if cut is not None and len(total) > cut else total
     return f"exit {proc.returncode}\n{out}"
 
@@ -268,8 +254,9 @@ def read(args):
 def execute(call):
     try:
         args = json.loads(call.arguments)
-        status(f"{call.name} {args.get('path') or args.get('command') or ''}".rstrip())
-        result = {"write": write, "shell": shell, "read": read}[call.name](args)
+        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + (args.get("path") or args.get("command") or "")
+        with console.status(label.strip(), spinner="dots"):
+            result = {"write": write, "shell": shell, "read": read}[call.name](args)
     except Exception as exc:
         result = f"error: {type(exc).__name__}: {exc}"
         console.print(result, style="red", markup=False, highlight=False)
@@ -291,51 +278,64 @@ def compact(client, history):
     heal(history)
     history[:] = [item(i) for i in client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history).output]
     save(history)
-    status(f"compacted to {len(history)} items")
+    dim(f"compacted to {len(history)} items")
 
 
-def footer(u):
+def tally(used, u):
     d = u.input_tokens_details
     written = getattr(d, "cache_write_tokens", None) or 0
-    line = f"in {u.input_tokens:,} · cached {d.cached_tokens:,} · written {written:,} · out {u.output_tokens:,} · ctx {u.total_tokens:,}"
+    for key, n in (("calls", 1), ("in", u.input_tokens), ("cached", d.cached_tokens), ("written", written), ("out", u.output_tokens)):
+        used[key] += n
+    used["ctx"] = u.total_tokens
     if ARGS.model in PRICES:
         p_in, p_cached, p_write, p_out = PRICES[ARGS.model]
-        usd = ((u.input_tokens - d.cached_tokens - written) * p_in + d.cached_tokens * p_cached + written * p_write + u.output_tokens * p_out) / 1e6
-        TOTAL["usd"] += usd
-        line += f" · ${usd:.4f} · session ${TOTAL['usd']:.4f}"
+        used["usd"] += ((u.input_tokens - d.cached_tokens - written) * p_in + d.cached_tokens * p_cached + written * p_write + u.output_tokens * p_out) / 1e6
+
+
+def footer(used):
+    if not used["calls"]:
+        return
+    line = f"{used['calls']} calls · in {used['in']:,} · cached {used['cached']:,} · written {used['written']:,} · out {used['out']:,} · ctx {used['ctx']:,}"
+    if ARGS.model in PRICES:
+        TOTAL["usd"] += used["usd"]
+        line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
     dim(line)
 
 
 def turn(client, history, pending):
     heal(history)
+    used = {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "usd": 0.0}
     retry = True
-    while True:
-        try:
-            final = stream(client, request(history, pending))
-        except BadRequestError as exc:
-            if not retry or exc.code != "context_length_exceeded" and "context" not in str(exc).lower():
-                raise
-            history += pending
-            compact(client, history)
-            pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
-            continue
-        if final is None or final.status != "completed":
-            console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
-            return
-        retry = True
-        history += pending + [item(i) for i in final.output]
-        save(history)
-        footer(final.usage)
-        calls = [i for i in final.output if i.type == "function_call"]
-        if not calls:
-            return
-        if typed():
-            return dim("stopping before the next action")
-        pending = [execute(c) for c in calls]
-        if typed():
-            history += pending
+    try:
+        while True:
+            try:
+                final = stream(client, request(history, pending))
+            except BadRequestError as exc:
+                if not retry or exc.code != "context_length_exceeded" and "context" not in str(exc).lower():
+                    raise
+                history += pending
+                compact(client, history)
+                pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
+                continue
+            if final is None or final.status != "completed":
+                console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
+                return
+            retry = True
+            history += pending + [item(i) for i in final.output]
             save(history)
-            return dim("stopping after this action")
+            tally(used, final.usage)
+            calls = [i for i in final.output if i.type == "function_call"]
+            if not calls:
+                return
+            if typed():
+                return dim("stopping before the next action")
+            pending = [execute(c) for c in calls]
+            if typed():
+                history += pending
+                save(history)
+                return dim("stopping after this action")
+    finally:
+        footer(used)
 
 
 def command(client, history, line):
@@ -343,7 +343,7 @@ def command(client, history, line):
         if HISTORY.exists():
             HISTORY.rename(STATE / time.strftime("history-%Y%m%d-%H%M%S.json"))
         history.clear()
-        status("fresh session")
+        dim("fresh session")
     elif line == "/compact":
         compact(client, history)
     elif line in ("/quit", "/exit"):

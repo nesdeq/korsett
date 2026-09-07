@@ -11,7 +11,7 @@ from harbor.models.agent.context import AgentContext  # noqa: E402
 
 from bench import harbor_agent, usage  # noqa: E402
 
-SAMPLE_LOG = "korsett gpt-5.6-luna · effort high · 3 files, 77 B · new session\nin 6,140 · cached 0 · written 5,949 · out 83 · ctx 6,223 · $0.0016 · session $0.0016\n▸ write hello.py\nin 6,256 · cached 5,949 · written 101 · out 35 · ctx 6,291 · $0.0003 · session $0.0019\n"
+SAMPLE_LOG = "korsett gpt-5.6-luna · effort high · 3 files, 77 B · new session\n--- a/hello.py\n+++ b/hello.py\n2 calls · in 12,396 · cached 5,949 · written 6,050 · out 118 · ctx 6,291 · $0.0019 · session $0.0019\n"
 
 
 class FakeEnv:
@@ -32,7 +32,7 @@ used = usage.tally(SAMPLE_LOG)
 assert used == {"calls": 2, "input": 12396, "cached": 5949, "written": 6050, "output": 118, "cost_usd": used["cost_usd"]}, used
 assert abs(used["cost_usd"] - 0.0019) < 1e-9, used
 assert usage.tally("nothing here") is None
-assert usage.tally(SAMPLE_LOG.replace(" · $0.0016 · session $0.0016", ""))["cost_usd"] is None
+assert usage.tally(SAMPLE_LOG.replace(" · $0.0019 · session $0.0019", ""))["cost_usd"] is None
 
 with tempfile.TemporaryDirectory() as tmp:
     logs = Path(tmp)
