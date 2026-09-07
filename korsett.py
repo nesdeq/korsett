@@ -35,6 +35,9 @@ TOTAL = {"usd": 0.0}
 console = Console()
 # USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-08-31
 PRICES = {"gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
+# the same four rates once a request passes 272K input tokens, and $10 per 1k web searches; same source
+LONG = {"gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
+LONG_CONTEXT, WEB_SEARCH = 272_000, 10.00 / 1000
 
 MODULES = (
     "How could I devise an experiment to help solve that problem?",
@@ -277,22 +280,32 @@ def heal(history):
         history.append(output(history[-1]["call_id"], "interrupted before this call could run"))
 
 
+def price(u, searches=0):
+    if ARGS.model not in PRICES:
+        return None
+    d = getattr(u, "input_tokens_details", None)
+    cached, written = getattr(d, "cached_tokens", 0) or 0, getattr(d, "cache_write_tokens", 0) or 0
+    p_in, p_cached, p_write, p_out = (LONG if u.input_tokens > LONG_CONTEXT else PRICES)[ARGS.model]
+    return ((u.input_tokens - cached - written) * p_in + cached * p_cached + written * p_write + u.output_tokens * p_out) / 1e6 + searches * WEB_SEARCH
+
+
 def compact(client, history):
     heal(history)
-    history[:] = [item(i) for i in client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history).output]
+    result = client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history)
+    history[:] = [item(i) for i in result.output]
     save(history)
-    dim(f"compacted to {len(history)} items")
+    usd = price(result.usage) if result.usage else None
+    TOTAL["usd"] += usd or 0
+    dim(f"compacted to {len(history)} items" + (f" · ${usd:.4f} · session ${TOTAL['usd']:.4f}" if usd is not None else ""))
 
 
-def tally(used, u):
+def tally(used, u, searches):
     d = u.input_tokens_details
     written = getattr(d, "cache_write_tokens", None) or 0
-    for key, n in (("calls", 1), ("in", u.input_tokens), ("cached", d.cached_tokens), ("written", written), ("out", u.output_tokens)):
+    for key, n in (("calls", 1), ("in", u.input_tokens), ("cached", d.cached_tokens), ("written", written), ("out", u.output_tokens), ("searches", searches)):
         used[key] += n
     used["ctx"] = u.total_tokens
-    if ARGS.model in PRICES:
-        p_in, p_cached, p_write, p_out = PRICES[ARGS.model]
-        used["usd"] += ((u.input_tokens - d.cached_tokens - written) * p_in + d.cached_tokens * p_cached + written * p_write + u.output_tokens * p_out) / 1e6
+    used["usd"] += price(u, searches) or 0
 
 
 def footer(used):
@@ -302,12 +315,14 @@ def footer(used):
     if ARGS.model in PRICES:
         TOTAL["usd"] += used["usd"]
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
+    if used["searches"]:
+        line += f" · {used['searches']} searches"
     dim(line)
 
 
 def turn(client, history, pending):
     heal(history)
-    used = {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "usd": 0.0}
+    used = {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0}
     retry = True
     try:
         while True:
@@ -320,13 +335,14 @@ def turn(client, history, pending):
                 compact(client, history)
                 pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
                 continue
+            if final is not None and final.usage:
+                tally(used, final.usage, sum(i.type == "web_search_call" for i in final.output))
             if final is None or final.status != "completed":
                 console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
                 return
             retry = True
             history += pending + [item(i) for i in final.output]
             save(history)
-            tally(used, final.usage)
             calls = [i for i in final.output if i.type == "function_call"]
             if not calls:
                 return
