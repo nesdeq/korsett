@@ -50,7 +50,7 @@ class Korsett(BaseInstalledAgent):
 
     def populate_context_post_run(self, context):
         log = self.logs_dir / LOG
-        used = tally(log.read_text(encoding="utf-8", errors="replace"), self._model()) if log.exists() else None
+        used = tally(log.read_text(encoding="utf-8", errors="replace")) if log.exists() else None
         if used:
             context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens = used["input"], used["cached"], used["output"]
             context.cost_usd = used["cost_usd"]

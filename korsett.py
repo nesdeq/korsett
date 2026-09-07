@@ -1,10 +1,12 @@
+#!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["openai>=3.8"]
+# dependencies = ["openai>=3.8", "rich>=14", "prompt_toolkit>=3.0"]
 # ///
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import os
@@ -13,19 +15,25 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 
 from openai import BadRequestError, OpenAI
-
-with suppress(ImportError):
-    import readline
+from prompt_toolkit import PromptSession
+from prompt_toolkit.history import FileHistory
+from prompt_toolkit.key_binding import KeyBindings
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.syntax import Syntax
 
 CWD = Path.cwd()
 STATE = Path(os.environ.get("KORSETT_STATE") or CWD / ".korsett")
 HISTORY = STATE / "history.json"
-DIM, BOLD, RESET = ("\033[2m", "\033[1m", "\033[0m") if sys.stdout.isatty() else ("", "", "")
 ARGS = argparse.Namespace()
+TOTAL = {"usd": 0.0}
+console = Console()
+# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-08-31
+PRICES = {"gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
 
 MODULES = (
     "How could I devise an experiment to help solve that problem?",
@@ -95,9 +103,10 @@ SYSTEM = (
     "block. Neither the modules nor the plan appear in a reply, and a question that needs no action gets "
     "a plain answer.\n\n"
     + "\n".join(f"{n}. {module}" for n, module in enumerate(MODULES, 1))
-    + "\n\nVoice: brief, plain prose, no preamble, no lists unless the content is a list, no markdown "
-    "markup and no em dashes since the terminal shows raw text. Say what you did and what you found; "
-    "when you cannot do something, say exactly that."
+    + "\n\nVoice: brief, plain prose, no preamble, no lists unless the content is a list. Markdown is "
+    "rendered: use a fenced block with a language tag for code, and nothing else unless it earns its "
+    "place. No em dashes. Say what you did and what you found; when you cannot do something, say "
+    "exactly that."
 )
 
 
@@ -119,7 +128,15 @@ TOOLS = [
 ]
 JUNK = ".git|.korsett|.venv|venv|node_modules|__pycache__|dist|build|.next|target|vendor|.tox|.mypy_cache|.pytest_cache|.ruff_cache|.cache|.idea|.vscode|*.lock|package-lock.json"
 SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|*.java|*.kt|*.kts|*.scala|*.c|*.h|*.cc|*.cpp|*.hpp|*.cs|*.rb|*.php|*.swift|*.m|*.dart|*.lua|*.zig|*.ex|*.exs|*.erl|*.hs|*.ml|*.clj|*.el|*.sh|*.bash|*.zsh|*.fish|*.ps1|*.sql|*.html|*.css|*.scss|*.less|*.md|*.toml|*.yaml|*.yml|*.json|*.xml|*.proto|*.graphql|*.tf|*.nix|*.cmake|*.mk|*.gradle|*.sbt|*.csproj|*.sln|*.cfg|*.ini|Makefile|Dockerfile*|Justfile|Gemfile|Rakefile|Procfile|go.mod|go.sum|requirements*.txt|CMakeLists.txt|.gitignore|.dockerignore"
-CITES = str.maketrans("", "", "")
+CITES = str.maketrans("", "", "")
+
+
+def dim(text):
+    console.print(text, style="dim", markup=False, highlight=False, soft_wrap=not console.is_terminal)
+
+
+def status(text):
+    console.print(f"▸ {text}", style="cyan", markup=False, highlight=False, soft_wrap=not console.is_terminal)
 
 
 def block(text):
@@ -158,7 +175,7 @@ def request(history, pending):
     return dict(
         model=ARGS.model, instructions=SYSTEM, tools=TOOLS, parallel_tool_calls=False, store=False, stream=True,
         input=history + pending + [{"role": "developer", "content": [block(dump())]}],
-        reasoning={"effort": ARGS.effort} | ({"summary": "auto"} if ARGS.effort != "none" else {}),
+        reasoning={"effort": ARGS.effort} | ({"summary": "auto"} if ARGS.reasoning and ARGS.effort != "none" else {}),
         include=["reasoning.encrypted_content"],
         prompt_cache_key=hashlib.sha256(str(CWD).encode()).hexdigest(),
         prompt_cache_retention="24h",
@@ -168,18 +185,41 @@ def request(history, pending):
 
 
 def stream(client, req):
-    final = None
+    final, text, live = None, "", None
+    spin = console.status("thinking", spinner="dots")
+    if console.is_terminal:
+        spin.start()
     for ev in client.responses.create(**req):
-        if ev.type == "response.output_text.delta":
-            print(ev.delta.translate(CITES), end="", flush=True)
+        if ev.type == "response.output_text.delta" and not console.is_terminal:
+            sys.stdout.write(ev.delta.translate(CITES))
+        elif ev.type == "response.output_text.delta":
+            spin.stop()
+            text += ev.delta.translate(CITES)
+            if live is None:
+                live = Live(Markdown(text, code_theme="ansi_dark"), console=console, refresh_per_second=8, vertical_overflow="visible")
+                live.start()
+            else:
+                live.update(Markdown(text, code_theme="ansi_dark"))
+        elif ev.type == "response.output_text.done":
+            if live is not None:
+                live.stop()
+            else:
+                print()
+            live, text = None, ""
         elif ev.type == "response.reasoning_summary_text.delta":
-            print(f"{DIM}{ev.delta}{RESET}", end="", flush=True)
-        elif ev.type in ("response.output_text.done", "response.reasoning_summary_text.done"):
-            print()
+            spin.stop()
+            console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
+        elif ev.type == "response.reasoning_summary_text.done":
+            console.print()
+        elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
+            spin.stop()
         elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
             final = ev.response
         elif ev.type == "error":
-            print(f"stream error: {ev.message}", file=sys.stderr)
+            console.print(f"stream error: {ev.message}", style="red", markup=False, highlight=False)
+    spin.stop()
+    if live is not None:
+        live.stop()
     return final
 
 
@@ -189,21 +229,35 @@ def write(args):
         raise ValueError(f"{args['path']} is outside the working directory")
     if (CWD / ".git").exists() and subprocess.run(["git", "check-ignore", "-q", args["path"]], cwd=CWD, capture_output=True).returncode == 0:
         raise ValueError(f"{args['path']} is git-ignored and would be invisible in the codebase block")
+    old = target.read_text(encoding="utf-8") if target.is_file() else None
     if args["content"] is None:
         target.unlink()
         return f"deleted {args['path']}"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(args["content"], encoding="utf-8")
+    if old is None:
+        console.print(Syntax(args["content"], Syntax.guess_lexer(args["path"], args["content"]), theme="ansi_dark", background_color="default", word_wrap=True))
+    else:
+        lines = lambda text: (text if text.endswith("\n") else text + "\n").splitlines(True)  # noqa: E731
+        diff = "".join(difflib.unified_diff(lines(old), lines(args["content"]), f"a/{args['path']}", f"b/{args['path']}"))
+        console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
     return f"wrote {args['path']} ({len(args['content'])} chars)"
 
 
 def shell(args):
-    print(f"{BOLD}$ {args['command']}{RESET}")
-    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    print(proc.stdout, end="")
-    out, cut = proc.stdout, args["max_output"]
-    if cut is not None and len(out) > cut:
-        out = out[:cut] + f"\n[output cut at {cut} characters; {len(proc.stdout)} total]"
+    proc = subprocess.Popen(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    lines = []
+    try:
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            lines.append(line)
+        proc.wait()
+    except KeyboardInterrupt:
+        proc.kill()
+        raise
+    total, cut = "".join(lines), args["max_output"]
+    out = total[:cut] + f"\n[output cut at {cut} characters; {len(total)} total]" if cut is not None and len(total) > cut else total
     return f"exit {proc.returncode}\n{out}"
 
 
@@ -214,11 +268,11 @@ def read(args):
 def execute(call):
     try:
         args = json.loads(call.arguments)
-        print(f"{DIM}{call.name} {args.get('path', '')}".rstrip() + RESET)
+        status(f"{call.name} {args.get('path') or args.get('command') or ''}".rstrip())
         result = {"write": write, "shell": shell, "read": read}[call.name](args)
     except Exception as exc:
         result = f"error: {type(exc).__name__}: {exc}"
-        print(f"{DIM}{result}{RESET}")
+        console.print(result, style="red", markup=False, highlight=False)
     return output(call.call_id, result)
 
 
@@ -237,7 +291,19 @@ def compact(client, history):
     heal(history)
     history[:] = [item(i) for i in client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history).output]
     save(history)
-    print(f"{DIM}compacted to {len(history)} items{RESET}")
+    status(f"compacted to {len(history)} items")
+
+
+def footer(u):
+    d = u.input_tokens_details
+    written = getattr(d, "cache_write_tokens", None) or 0
+    line = f"in {u.input_tokens:,} · cached {d.cached_tokens:,} · written {written:,} · out {u.output_tokens:,} · ctx {u.total_tokens:,}"
+    if ARGS.model in PRICES:
+        p_in, p_cached, p_write, p_out = PRICES[ARGS.model]
+        usd = ((u.input_tokens - d.cached_tokens - written) * p_in + d.cached_tokens * p_cached + written * p_write + u.output_tokens * p_out) / 1e6
+        TOTAL["usd"] += usd
+        line += f" · ${usd:.4f} · session ${TOTAL['usd']:.4f}"
+    dim(line)
 
 
 def turn(client, history, pending):
@@ -254,23 +320,22 @@ def turn(client, history, pending):
             pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
             continue
         if final is None or final.status != "completed":
-            print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", file=sys.stderr)
+            console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
             return
         retry = True
         history += pending + [item(i) for i in final.output]
         save(history)
-        u, d = final.usage, final.usage.input_tokens_details
-        print(f"{DIM}in {u.input_tokens} (cached {d.cached_tokens}, written {getattr(d, 'cache_write_tokens', None) or 0}) · out {u.output_tokens} · context {u.total_tokens}{RESET}")
+        footer(final.usage)
         calls = [i for i in final.output if i.type == "function_call"]
         if not calls:
             return
         if typed():
-            return print(f"{DIM}stopping before the next action{RESET}")
+            return dim("stopping before the next action")
         pending = [execute(c) for c in calls]
         if typed():
             history += pending
             save(history)
-            return print(f"{DIM}stopping after this action{RESET}")
+            return dim("stopping after this action")
 
 
 def command(client, history, line):
@@ -278,13 +343,13 @@ def command(client, history, line):
         if HISTORY.exists():
             HISTORY.rename(STATE / time.strftime("history-%Y%m%d-%H%M%S.json"))
         history.clear()
-        print(f"{DIM}fresh session{RESET}")
+        status("fresh session")
     elif line == "/compact":
         compact(client, history)
     elif line in ("/quit", "/exit"):
         raise EOFError
     else:
-        print(f"{DIM}commands: /new /compact /quit{RESET}")
+        dim("commands: /new /compact /quit")
 
 
 def main():
@@ -295,23 +360,29 @@ def main():
     p.add_argument("--api-key", help="default OPENAI_API_KEY")
     p.add_argument("--base-url", help="default OPENAI_BASE_URL")
     p.add_argument("--max-output", type=int, help="cap on output tokens per response, reasoning included")
+    p.add_argument("--reasoning", action="store_true", help="show reasoning summaries")
     ARGS = p.parse_args()
     shutil.which("tree") or sys.exit("korsett needs tree 2.x on PATH: brew install tree, apt install tree, dnf install tree")
     client = OpenAI(api_key=ARGS.api_key, base_url=ARGS.base_url)
     history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
     listed = files()
     state = f"resumed {len(history)} items" if history else "new session"
-    print(f"{BOLD}korsett{RESET} {ARGS.model} · effort {ARGS.effort} · {len(listed)} files, {sum((CWD / f).stat().st_size for f in listed):,} B · {state}")
+    console.print(f"[bold]korsett[/] {ARGS.model} · effort {ARGS.effort} · {len(listed)} file{'s' * (len(listed) != 1)}, {sum((CWD / f).stat().st_size for f in listed):,} B · {state}", highlight=False, soft_wrap=not console.is_terminal)
     if not sys.stdin.isatty():
         return turn(client, history, [{"role": "user", "content": [block(sys.stdin.read().strip())]}])
+    dim("Enter sends, Alt+Enter adds a line, paste keeps its lines · type during a run to stop after the current step, Ctrl+C kills it · /new /compact /quit")
+    STATE.mkdir(exist_ok=True)
+    keys = KeyBindings()
+    keys.add("enter")(lambda event: event.current_buffer.validate_and_handle())
+    keys.add("escape", "enter")(lambda event: event.current_buffer.insert_text("\n"))
+    session = PromptSession(history=FileHistory(str(STATE / "input")), multiline=True, key_bindings=keys, prompt_continuation="  ")
     while True:
+        console.rule(style="dim")
         try:
-            line = input("❯ ").strip()
+            line = session.prompt([("bold ansigreen", "❯ ")]).strip()
         except EOFError:
-            print()
             return
         except KeyboardInterrupt:
-            print()
             continue
         try:
             if line.startswith("/"):
@@ -321,9 +392,9 @@ def main():
         except EOFError:
             return
         except KeyboardInterrupt:
-            print(f"\n{DIM}interrupted{RESET}")
+            dim("interrupted")
         except Exception as exc:
-            print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            console.print(f"error: {type(exc).__name__}: {exc}", style="red", markup=False, highlight=False)
 
 
 if __name__ == "__main__":
