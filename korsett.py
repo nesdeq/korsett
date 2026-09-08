@@ -10,10 +10,12 @@ import difflib
 import hashlib
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -132,7 +134,6 @@ TOOLS = [
 ]
 JUNK = ".git|.korsett|.venv|venv|node_modules|__pycache__|dist|build|.next|target|vendor|.tox|.mypy_cache|.pytest_cache|.ruff_cache|.cache|.idea|.vscode|*.lock|package-lock.json"
 SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|*.java|*.kt|*.kts|*.scala|*.c|*.h|*.cc|*.cpp|*.hpp|*.cs|*.rb|*.php|*.swift|*.m|*.dart|*.lua|*.zig|*.ex|*.exs|*.erl|*.hs|*.ml|*.clj|*.el|*.sh|*.bash|*.zsh|*.fish|*.ps1|*.sql|*.html|*.css|*.scss|*.less|*.md|*.toml|*.yaml|*.yml|*.json|*.xml|*.proto|*.graphql|*.tf|*.nix|*.cmake|*.mk|*.gradle|*.sbt|*.csproj|*.sln|*.cfg|*.ini|Makefile|Dockerfile*|Justfile|Gemfile|Rakefile|Procfile|go.mod|go.sum|requirements*.txt|CMakeLists.txt|.gitignore|.dockerignore"
-CITES = str.maketrans("", "", "")
 
 
 def dim(text):
@@ -197,6 +198,15 @@ def request(history):
     )
 
 
+def settled(text):
+    cuts = [m.end() for m in re.finditer(r"\n\n+", text) if len(re.findall(r"^\s*(```|~~~)", text[:m.start()], re.M)) % 2 == 0]
+    return cuts[-1] if cuts else 0
+
+
+def show(text):
+    console.print(Markdown(text, code_theme="ansi_dark"), "")
+
+
 def stream(client, req):
     final, text, live = None, "", None
     spin = console.status("thinking", spinner="dots")
@@ -204,18 +214,21 @@ def stream(client, req):
         spin.start()
     for ev in client.responses.create(**req):
         if ev.type == "response.output_text.delta" and not console.is_terminal:
-            sys.stdout.write(ev.delta.translate(CITES))
+            sys.stdout.write(ev.delta)
         elif ev.type == "response.output_text.delta":
             spin.stop()
-            text += ev.delta.translate(CITES)
+            text += ev.delta
             if live is None:
-                live = Live(Markdown(text, code_theme="ansi_dark"), console=console, refresh_per_second=8)
+                live = Live(console=console, refresh_per_second=8, transient=True)
                 live.start()
-            else:
-                live.update(Markdown(text, code_theme="ansi_dark"))
+            if cut := settled(text):
+                show(text[:cut])
+                text = text[cut:]
+            live.update(Markdown(text, code_theme="ansi_dark"))
         elif ev.type == "response.output_text.done":
             if live is not None:
                 live.stop()
+                show(text)
             else:
                 print()
             live, text = None, ""
@@ -226,10 +239,11 @@ def stream(client, req):
             console.print()
         elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
             spin.update("searching the web")
-        elif ev.type == "response.web_search_call.completed":
+        elif ev.type == "response.output_item.done" and ev.item.type == "web_search_call":
+            dim(f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}")
             spin.update("thinking")
         elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
-            spin.update({"write": "writing", "shell": "running", "read": "reading"}.get(ev.item.name, ev.item.name))
+            spin.update(ev.item.name)
         elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
             final = ev.response
         elif ev.type == "error":
@@ -255,9 +269,9 @@ def write(args):
     diff = "".join(difflib.unified_diff(lines(old), lines(new), f"a/{args['path']}", f"b/{args['path']}"))
     console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
     if args["content"] is None:
-        return f"deleted {args['path']}"
+        return "deleted"
     hidden = target.relative_to(CWD.resolve()) not in files()
-    return f"wrote {args['path']} ({len(new)} chars)" + "; the codebase block never shows this path (ignored, dependency or non-source), read it back with shell" * hidden
+    return f"wrote {len(new)} chars" + "; the codebase block never shows this path (ignored, dependency or non-source), read it back with shell" * hidden
 
 
 def shell(args):
@@ -272,14 +286,16 @@ def read(args):
 
 
 def execute(call):
+    start, label = time.monotonic(), call.name
     try:
         args = json.loads(call.arguments)
-        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + next(iter((args.get("path") or args.get("command") or "").splitlines()), "")
+        label += " " + next(iter((args.get("path") or args.get("command") or "").splitlines()), "")
         with console.status(Text(label, no_wrap=True, overflow="ellipsis"), spinner="dots"):
             result = {"write": write, "shell": shell, "read": read}[call.name](args)
+        note = f"{len(result):,} chars" if call.name == "read" else result.split("\n", 1)[0]
     except Exception as exc:
-        result = f"error: {type(exc).__name__}: {exc}"
-        console.print(result, style="red", markup=False, highlight=False)
+        result = note = f"error: {type(exc).__name__}: {exc}"
+    console.print(f"{label} · {note} · {time.monotonic() - start:.1f}s", style="red" if note.startswith("error") else "dim", markup=False, highlight=False, soft_wrap=not console.is_terminal)
     return output(call.call_id, result)
 
 
@@ -305,7 +321,7 @@ def price(u, searches=0):
 
 
 def counter():
-    return {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0}
+    return {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0, "s": 0.0}
 
 
 def compact(client, history, used):
@@ -336,14 +352,14 @@ def footer(used):
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
     if used["searches"]:
         line += f" · {used['searches']} searches"
-    dim(line)
+    dim(line + f" · {used['s']:.0f}s" * bool(used["s"]))
 
 
 def turn(client, history, pending):
     heal(history)
     history += pending
     save(history)
-    used, retry = counter(), True
+    used, retry, start = counter(), True, time.monotonic()
     try:
         while True:
             try:
@@ -375,6 +391,7 @@ def turn(client, history, pending):
             if typed():
                 return dim("stopping after this action")
     finally:
+        used["s"] = time.monotonic() - start
         footer(used)
 
 

@@ -34,7 +34,7 @@ korsett [--model gpt-5.6-luna] [--effort high] [--max-output N] [--reasoning] [-
 
 Start it in a directory and it resumes there: state is `.korsett/` under that directory (or `$KORSETT_STATE`), nothing is written anywhere else. Piped stdin is one task, run to completion. Enter sends, Alt+Enter adds a line, a pasted task keeps its lines. History compacts itself when the context window overflows. Commands: `/new`, `/compact`, `/quit`.
 
-On screen, two things persist: every write as a colored diff, and the reply as rendered markdown. Everything in between is one transient line naming the activity (thinking, searching the web, running a command, writing a file). One dim footer per turn: calls, exact tokens, dollars, session total.
+On screen: a dim line per action (tool, outcome, seconds) and per web search, every write as a colored diff, the reply as rendered markdown that scrolls like plain text, and one dim footer per turn: calls, exact tokens, dollars, session total, seconds.
 
 ## How it works
 
