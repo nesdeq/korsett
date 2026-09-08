@@ -1,3 +1,5 @@
 .korsett/
+.venv/
 bench/out/
 __pycache__/
+uv.lock

@@ -9,13 +9,13 @@
 3. **One action per response.** Each write or command sees the result of the one before it.
 4. **Live facts, never recall.** Every technical decision (library, API, version, flag, error) comes from a web search in the session, cited by URL.
 5. **Unattended.** No approval prompts. It works until done or until it has a question only you can answer; type a line to stop it after the current step.
-6. **Writes stay in the working directory.** Everything else on the machine is read-only.
+6. **Writes stay in the working directory.** `write` refuses any path outside it; `shell` is unrestricted and instructed to do the same.
 7. **Cache discipline.** Append-only history behind an explicit prompt-cache breakpoint; the codebase dump is the only uncached input.
 8. **Minimal.** About 400 lines. Read it in ten minutes.
 
 ## Why this one-shots on a cheap model
 
-Cheap models fail agentic coding for two reasons: they act on partial context (the wrong file, an old version, a guessed signature) and they wander through long tool loops. korsett removes both. The model always holds the current codebase, so there is nothing to retrieve and nothing to guess; the plan comes before the first action; every action is checked against fresh state. Prompt caching pays for it: history reads back at a tenth of the price, so the budget goes to the dump. Measured on gpt-5.6-luna: the second call of a turn served 5,949 tokens from cache and wrote 101; a 50K-token codebase costs about a cent per call. Benchmark numbers come from `bench/`, a Terminal-Bench 2.1 adapter with a cost model: [bench/howto.md](bench/howto.md).
+Cheap models fail agentic coding for two reasons: they act on partial context (the wrong file, an old version, a guessed signature) and they wander through long tool loops. korsett removes both. The model always holds the current codebase, so there is nothing to retrieve and nothing to guess; the plan comes before the first action; every action is checked against fresh state. Prompt caching pays for it: history reads back at a tenth of the price, so the budget goes to the dump. Measured on gpt-5.6-luna: the second call of a turn served 5,949 tokens from cache and wrote 101; a 50K-token codebase costs about a cent per call. Benchmark numbers come from `bench/`, a Terminal-Bench 2.1 adapter with a cost model: [bench/README.md](bench/README.md).
 
 ## Install
 
