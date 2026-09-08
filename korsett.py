@@ -14,7 +14,7 @@ import select
 import shutil
 import subprocess
 import sys
-import time
+from datetime import datetime
 from pathlib import Path
 
 from openai import BadRequestError, OpenAI
@@ -33,7 +33,7 @@ HISTORY = STATE / "history.json"
 ARGS = argparse.Namespace()
 TOTAL = {"usd": 0.0}
 console = Console()
-# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-08-31
+# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-09-08
 PRICES = {"gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
 # the same four rates once a request passes 272K input tokens, and $10 per 1k web searches; same source
 LONG = {"gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
@@ -125,7 +125,7 @@ TOOLS = [
           "content": {"type": ["string", "null"], "description": "The complete new file text; null deletes the file."}}),
     tool("shell", "Run one shell command in the working directory to completion; returns the exit code and combined output.",
          {"command": {"type": "string", "description": "The command, as typed at a POSIX shell."},
-          "max_output": {"type": ["integer", "null"], "description": "Keep only the first N characters of the output; null keeps all of it."}}),
+          "max_output": {"type": ["integer", "null"], "minimum": 0, "description": "Keep only the first N characters of the output; null keeps all of it."}}),
     tool("read", "Read a UTF-8 text file outside the working directory; everything inside it is already in the codebase block.",
          {"path": {"type": "string", "description": "Absolute path, or relative to the working directory."}}),
     {"type": "web_search"},
@@ -152,8 +152,19 @@ def item(i):
 
 
 def files():
-    listed = subprocess.run(["tree", "-afi", "--noreport", "--gitignore", "--ignore-case", "-I", JUNK, "-P", SOURCE, "."], cwd=CWD, capture_output=True, text=True, check=True).stdout
-    return sorted(p for p in (Path(line.split(" -> ")[0]) for line in listed.splitlines()) if (CWD / p).is_file())
+    proc = subprocess.run(["tree", "-aJfN", "--noreport", "--gitignore", "--ignore-case", "-I", JUNK, "-P", SOURCE, "."], cwd=CWD, capture_output=True)
+    try:
+        stack = json.loads(proc.stdout.decode("utf-8", errors="replace"))
+    except ValueError:
+        sys.exit(f"tree failed: {proc.stderr.decode(errors='replace').strip() or proc.returncode}")
+    found = []
+    while stack:
+        node = stack.pop()
+        if "contents" in node:
+            stack += node["contents"]
+        elif "name" in node and (CWD / node["name"]).is_file():
+            found.append(Path(node["name"]))
+    return sorted(found)
 
 
 def typed():
@@ -164,17 +175,19 @@ def dump():
     parts = []
     for p in files():
         try:
-            parts.append(f'<file path="{p}">\n{(CWD / p).read_text(encoding="utf-8")}\n</file>')
+            parts.append(f'<file path="{p}">\n{(CWD / p).read_bytes().decode("utf-8")}\n</file>')
         except UnicodeDecodeError:
             parts.append(f'<file path="{p}" binary="true" bytes="{(CWD / p).stat().st_size}"/>')
+        except OSError as exc:
+            parts.append(f'<file path="{p}" unreadable="{exc.strerror}"/>')
     return f'<codebase dir="{CWD}" files="{len(parts)}">\n' + "\n".join(parts) + "\n</codebase>"
 
 
-def request(history, pending):
-    (pending[-1].get("content") or pending[-1]["output"])[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
+def request(history):
+    (history[-1].get("content") or history[-1]["output"])[-1]["prompt_cache_breakpoint"] = {"mode": "explicit"}
     return dict(
         model=ARGS.model, instructions=SYSTEM, tools=TOOLS, parallel_tool_calls=False, store=False, stream=True,
-        input=history + pending + [{"role": "developer", "content": [block(dump())]}],
+        input=history + [{"role": "developer", "content": [block(dump())]}],
         reasoning={"effort": ARGS.effort} | ({"summary": "auto"} if ARGS.reasoning and ARGS.effort != "none" else {}),
         include=["reasoning.encrypted_content"],
         prompt_cache_key=hashlib.sha256(str(CWD).encode()).hexdigest(),
@@ -231,36 +244,37 @@ def write(args):
     target = (CWD / args["path"]).resolve()
     if not target.is_relative_to(CWD.resolve()):
         raise ValueError(f"{args['path']} is outside the working directory")
-    if (CWD / ".git").exists() and subprocess.run(["git", "check-ignore", "-q", args["path"]], cwd=CWD, capture_output=True).returncode == 0:
-        raise ValueError(f"{args['path']} is git-ignored and would be invisible in the codebase block")
-    old = target.read_text(encoding="utf-8") if target.is_file() else ""
+    old = target.read_bytes().decode("utf-8", errors="replace") if target.is_file() else ""
     new = args["content"] or ""
     if args["content"] is None:
         target.unlink()
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(new, encoding="utf-8")
+        target.write_bytes(new.encode("utf-8"))
     lines = lambda text: (text if text.endswith("\n") or not text else text + "\n").splitlines(True)  # noqa: E731
     diff = "".join(difflib.unified_diff(lines(old), lines(new), f"a/{args['path']}", f"b/{args['path']}"))
     console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
-    return f"deleted {args['path']}" if args["content"] is None else f"wrote {args['path']} ({len(new)} chars)"
+    if args["content"] is None:
+        return f"deleted {args['path']}"
+    hidden = target.relative_to(CWD.resolve()) not in files()
+    return f"wrote {args['path']} ({len(new)} chars)" + "; the codebase block never shows this path (ignored, dependency or non-source), read it back with shell" * hidden
 
 
 def shell(args):
-    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     total, cut = proc.stdout, args["max_output"]
     out = total[:cut] + f"\n[output cut at {cut} characters; {len(total)} total]" if cut is not None and len(total) > cut else total
     return f"exit {proc.returncode}\n{out}"
 
 
 def read(args):
-    return (CWD / args["path"]).read_text(encoding="utf-8")
+    return (CWD / args["path"]).read_bytes().decode("utf-8")
 
 
 def execute(call):
     try:
         args = json.loads(call.arguments)
-        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + (args.get("path") or args.get("command") or "").splitlines()[0]
+        label = {"write": "writing", "shell": "running", "read": "reading"}[call.name] + " " + next(iter((args.get("path") or args.get("command") or "").splitlines()), "")
         with console.status(Text(label, no_wrap=True, overflow="ellipsis"), spinner="dots"):
             result = {"write": write, "shell": shell, "read": read}[call.name](args)
     except Exception as exc:
@@ -277,34 +291,39 @@ def save(history):
 
 def heal(history):
     if history and history[-1].get("type") == "function_call":
-        history.append(output(history[-1]["call_id"], "interrupted before this call could run"))
+        history.append(output(history[-1]["call_id"], "interrupted: this call may or may not have run, its result was lost"))
 
 
 def price(u, searches=0):
     if ARGS.model not in PRICES:
         return None
     d = getattr(u, "input_tokens_details", None)
+    inp, out = getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0
     cached, written = getattr(d, "cached_tokens", 0) or 0, getattr(d, "cache_write_tokens", 0) or 0
-    p_in, p_cached, p_write, p_out = (LONG if u.input_tokens > LONG_CONTEXT else PRICES)[ARGS.model]
-    return ((u.input_tokens - cached - written) * p_in + cached * p_cached + written * p_write + u.output_tokens * p_out) / 1e6 + searches * WEB_SEARCH
+    p_in, p_cached, p_write, p_out = (LONG if inp > LONG_CONTEXT else PRICES)[ARGS.model]
+    return ((inp - cached - written) * p_in + cached * p_cached + written * p_write + out * p_out) / 1e6 + searches * WEB_SEARCH
 
 
-def compact(client, history):
+def counter():
+    return {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0}
+
+
+def compact(client, history, used):
     heal(history)
     result = client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history)
     history[:] = [item(i) for i in result.output]
     save(history)
-    usd = price(result.usage) if result.usage else None
-    TOTAL["usd"] += usd or 0
-    dim(f"compacted to {len(history)} items" + (f" · ${usd:.4f} · session ${TOTAL['usd']:.4f}" if usd is not None else ""))
+    if result.usage:
+        tally(used, result.usage, 0)
+    dim(f"compacted to {len(history)} items")
+    return used
 
 
 def tally(used, u, searches):
-    d = u.input_tokens_details
-    written = getattr(d, "cache_write_tokens", None) or 0
-    for key, n in (("calls", 1), ("in", u.input_tokens), ("cached", d.cached_tokens), ("written", written), ("out", u.output_tokens), ("searches", searches)):
-        used[key] += n
-    used["ctx"] = u.total_tokens
+    d = getattr(u, "input_tokens_details", None)
+    for key, n in (("calls", 1), ("in", getattr(u, "input_tokens", 0)), ("cached", getattr(d, "cached_tokens", 0)), ("written", getattr(d, "cache_write_tokens", 0)), ("out", getattr(u, "output_tokens", 0)), ("searches", searches)):
+        used[key] += n or 0
+    used["ctx"] = getattr(u, "total_tokens", 0) or 0
     used["usd"] += price(u, searches) or 0
 
 
@@ -322,18 +341,19 @@ def footer(used):
 
 def turn(client, history, pending):
     heal(history)
-    used = {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0}
-    retry = True
+    history += pending
+    save(history)
+    used, retry = counter(), True
     try:
         while True:
             try:
-                final = stream(client, request(history, pending))
+                final = stream(client, request(history))
             except BadRequestError as exc:
-                if not retry or exc.code != "context_length_exceeded" and "context" not in str(exc).lower():
+                if not retry or exc.code != "context_length_exceeded" and "exceeds the context window" not in str(exc):
                     raise
-                history += pending
-                compact(client, history)
-                pending, retry = [{"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]}], False
+                compact(client, history, used)
+                history.append({"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]})
+                retry = False
                 continue
             if final is not None and final.usage:
                 tally(used, final.usage, sum(i.type == "web_search_call" for i in final.output))
@@ -341,17 +361,18 @@ def turn(client, history, pending):
                 console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
                 return
             retry = True
-            history += pending + [item(i) for i in final.output]
+            history += [item(i) for i in final.output]
             save(history)
             calls = [i for i in final.output if i.type == "function_call"]
             if not calls:
                 return
             if typed():
-                return dim("stopping before the next action")
-            pending = [execute(c) for c in calls]
-            if typed():
-                history += pending
+                history += [output(c.call_id, "not run: the user stopped the turn before this call") for c in calls]
                 save(history)
+                return dim("stopping before the next action")
+            history += [execute(c) for c in calls]
+            save(history)
+            if typed():
                 return dim("stopping after this action")
     finally:
         footer(used)
@@ -360,11 +381,11 @@ def turn(client, history, pending):
 def command(client, history, line):
     if line == "/new":
         if HISTORY.exists():
-            HISTORY.rename(STATE / time.strftime("history-%Y%m%d-%H%M%S.json"))
+            HISTORY.rename(STATE / datetime.now().strftime("history-%Y%m%d-%H%M%S.%f.json"))
         history.clear()
         dim("fresh session")
     elif line == "/compact":
-        compact(client, history)
+        footer(compact(client, history, counter()))
     elif line in ("/quit", "/exit"):
         raise EOFError
     else:
@@ -375,7 +396,7 @@ def main():
     global ARGS
     p = argparse.ArgumentParser(prog="korsett", allow_abbrev=False)
     p.add_argument("--model", default="gpt-5.6-luna")
-    p.add_argument("--effort", default="high", choices=("none", "minimal", "low", "medium", "high", "xhigh", "max"))
+    p.add_argument("--effort", default="high", choices=("none", "low", "medium", "high", "xhigh", "max"))
     p.add_argument("--api-key", help="default OPENAI_API_KEY")
     p.add_argument("--base-url", help="default OPENAI_BASE_URL")
     p.add_argument("--max-output", type=int, help="cap on output tokens per response, reasoning included")

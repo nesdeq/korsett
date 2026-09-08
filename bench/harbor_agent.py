@@ -17,7 +17,7 @@ class Korsett(BaseInstalledAgent):
     MODEL_CONNECTION = ModelConnectionSpec(default_provider="openai", passthrough=True)
     SYSTEM_PACKAGES = {**BaseInstalledAgent.SYSTEM_PACKAGES, "tree": PackageSpec.standard("tree")}
     CLI_FLAGS = [
-        CliFlag("effort", cli="--effort", type="enum", choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        CliFlag("effort", cli="--effort", type="enum", choices=["none", "low", "medium", "high", "xhigh", "max"]),
         CliFlag("max_output", cli="--max-output", type="int"),
     ]
 
