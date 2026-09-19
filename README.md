@@ -1,41 +1,71 @@
 # korsett
 
-**A minimal AI coding agent for the terminal that puts your whole codebase in front of the model on every call.** One Python file, three dependencies, OpenAI Responses API, built to get one-shot results out of cheap models: the default is gpt-5.6-luna at $0.20 per million input tokens.
+a coding agent for the terminal that puts your whole codebase in front of the
+model on every single call. one python file, three dependencies, the openai
+responses api, default `gpt-5.6-luna` at $0.20 per million input tokens.
 
-## Principles
+cheap models fail at agentic coding for two reasons: they act on partial
+context (the wrong file, last week's version, a guessed signature) and they
+wander through long tool loops narrating every step of it. korsett removes
+both. every request ends with every source and markdown file in the working
+directory, read off disk right before the call, so there is nothing to retrieve
+and nothing to guess. the model plans before it touches anything, takes one
+action per response, and reports in plain prose or not at all.
 
-1. **Whole codebase, every call.** Every request ends with every source and markdown file in the working directory, read from disk right before the call. No file search, no partial reads, no stale view: the model never guesses what a function looks like.
-2. **Plan before the first edit.** SELF-DISCOVER ([arXiv 2402.03620](https://arxiv.org/abs/2402.03620)): the model selects, adapts and implements a reasoning structure from the paper's 39 modules before its first write or command.
-3. **One action per response.** Each write or command sees the result of the one before it.
-4. **Live facts, never recall.** Every technical decision (library, API, version, flag, error) comes from a web search in the session, cited by URL.
-5. **Unattended.** No approval prompts. It works until done or until it has a question only you can answer; type a line to stop it after the current step.
-6. **Writes stay in the working directory.** `write` refuses any path outside it; `shell` is unrestricted and instructed to do the same.
-7. **Cache discipline.** Append-only history behind an explicit prompt-cache breakpoint; the codebase dump is the only uncached input.
-8. **Minimal.** About 400 lines. Read it in ten minutes.
-
-## Why this one-shots on a cheap model
-
-Cheap models fail agentic coding for two reasons: they act on partial context (the wrong file, an old version, a guessed signature) and they wander through long tool loops. korsett removes both. The model always holds the current codebase, so there is nothing to retrieve and nothing to guess; the plan comes before the first action; every action is checked against fresh state. Prompt caching pays for it: history reads back at a tenth of the price, so the budget goes to the dump. Measured on gpt-5.6-luna: the second call of a turn served 5,949 tokens from cache and wrote 101; a 50K-token codebase costs about a cent per call. Benchmark numbers come from `bench/`, a Terminal-Bench 2.1 adapter with a cost model: [bench/README.md](bench/README.md).
-
-## Install
+## install
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/nesdeq/korsett/main/install.sh | sh
 ```
 
-Clones to `~/.local/share/korsett`, puts `korsett` in `~/.local/bin`; run again to update. Needs `uv` and `tree` 2.x (brew, apt, dnf); uv resolves the Python dependencies on first run. From a checkout, `./install.sh` or `./korsett.py`.
+clones to `~/.local/share/korsett`, puts `korsett` in `~/.local/bin`, run it
+again to update. needs `uv` and `tree` 2.x (brew, apt, dnf); the three python
+dependencies are declared in the script's own header and uv resolves them on
+first run. from a checkout it is `./install.sh`, or just `./korsett.py`.
 
-## Use
+## use
 
 ```sh
 export OPENAI_API_KEY=...
 korsett [--model gpt-5.6-luna] [--effort high] [--max-output N] [--reasoning] [--api-key K] [--base-url U]
 ```
 
-Start it in a directory and it resumes there: state is `.korsett/` under that directory (or `$KORSETT_STATE`), nothing is written anywhere else. Piped stdin is one task, run to completion. Enter sends, Alt+Enter adds a line, a pasted task keeps its lines. History compacts itself when the context window overflows. Commands: `/new`, `/compact`, `/quit`.
+start it in a directory and it resumes there: state is `.korsett/` under that
+directory (or `$KORSETT_STATE`), and nothing is written anywhere else. enter
+sends, alt+enter adds a line, a pasted task keeps its line breaks. type
+anything while it works to stop it after the current step, ctrl+c to kill it.
+piped stdin is one task, run to completion. commands are `/new`, `/compact`,
+`/quit`.
 
-On screen: a dim line per action (tool, outcome, seconds) and per web search, every write as a colored diff, the reply as rendered markdown that scrolls like plain text, and one dim footer per turn: calls, exact tokens, dollars, session total, seconds.
+on screen: a dim line per action (tool, outcome, seconds) and per web search,
+every write as a colored diff, the reply as rendered markdown that scrolls like
+plain text, and one footer per turn with calls, exact tokens, dollars, session
+total and seconds.
 
-## How it works
+## how it works
 
-Request order: instructions and tools (constant bytes), history (append-only, served from cache), this call's input with the cache breakpoint on its last block, then the dump (uncached, never stored). The dump is what `tree --gitignore` lists minus `JUNK` (dependency, build, cache and lock files), filtered by `SOURCE` (code and markdown); both are one-line constants at the top of `korsett.py`. Tools: `write` (whole file, inside the directory), `shell`, `read` (anywhere, read-only), and OpenAI's hosted `web_search`. Any OpenAI-compatible Responses endpoint works through `OPENAI_BASE_URL`.
+the request is instructions and tools first (constant bytes), then history,
+append only, behind an explicit prompt cache breakpoint, then the codebase dump
+last, uncached and never stored. the dump is what `tree --gitignore` lists
+minus dependency, build, cache and lock files, filtered to code and markdown;
+both lists are one-line constants at the top of `korsett.py`. the tools are
+`write` (one whole file, inside the working directory, null deletes it),
+`shell` (one command, to completion), `read` (anything outside the directory,
+read-only) and openai's hosted `web_search`. `write` refuses a path outside the
+working directory; `shell` could go anywhere and is told not to.
+
+the model runs self-discover ([arXiv 2402.03620](https://arxiv.org/abs/2402.03620))
+before its first write, one action per response so each sees the result of the
+one before it, and looks up every library, api, version and flag on the live
+web in the session rather than recalling it, citing the url. it works
+unattended: nothing to approve, it carries a task through tests included, and
+stops only when it is done or when a choice is genuinely yours. history
+compacts itself when the context window overflows. any openai-compatible
+responses endpoint works through `--base-url`.
+
+prompt caching is what pays for the dump: history reads back at a tenth of the
+price, so the budget goes to the one part that changes. a 50k token codebase
+runs about a cent a call on luna. the measurements, and a terminal-bench 2.1
+adapter to produce more of them, are in [bench/README.md](bench/README.md).
+
+458 lines of python. read the whole thing in ten minutes.
