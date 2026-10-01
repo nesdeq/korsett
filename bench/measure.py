@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["openai>=3.8", "tiktoken"]
+# dependencies = ["openai>=3.8", "rich>=14", "prompt_toolkit>=3.0", "tiktoken"]
 # ///
 import subprocess
 import sys
@@ -36,7 +36,7 @@ def main():
                 checkout(spec, path)
             korsett.CWD = path
             dump = korsett.dump()
-            print(f"{spec:50} {len(korsett.files()):6} {len(dump.encode()):12,} {len(enc.encode(dump)):11,}")
+            print(f"{spec:50} {len(korsett.files()):6} {len(dump.encode()):12,} {len(enc.encode(dump, disallowed_special=())):11,}")
 
 
 if __name__ == "__main__":

@@ -6,16 +6,22 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import difflib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import select
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import termios
 import time
+import tty
 from datetime import datetime
 from pathlib import Path
 
@@ -35,10 +41,10 @@ HISTORY = STATE / "history.json"
 ARGS = argparse.Namespace()
 TOTAL = {"usd": 0.0}
 console = Console()
-# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-09-08
-PRICES = {"gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
+# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-10-01
+PRICES = {"gpt-6-luna": (0.10, 0.01, 0.125, 0.50), "gpt-6-sol": (2.00, 0.20, 2.50, 10.00), "gpt-6-astra": (10.00, 1.00, 12.50, 50.00), "gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
 # the same four rates once a request passes 272K input tokens, and $10 per 1k web searches; same source
-LONG = {"gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
+LONG = {"gpt-6-luna": (0.20, 0.02, 0.25, 0.75), "gpt-6-sol": (4.00, 0.40, 5.00, 15.00), "gpt-6-astra": (20.00, 2.00, 25.00, 75.00), "gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
 LONG_CONTEXT, WEB_SEARCH = 272_000, 10.00 / 1000
 
 MODULES = (
@@ -92,14 +98,14 @@ SYSTEM = (
     "history, not state; the block wins. Never ask to see a file that is in the block, and never guess "
     "at content that is in it.\n\n"
     "Tools: write replaces one whole file inside the working directory (content null deletes it); shell "
-    "runs one command there to completion, with nobody watching; read fetches a file that lives outside "
-    "the working directory; web_search reads the live web. Tech moves fast and your training data is "
-    "stale by definition: every technical decision (which library, which API or version, what a flag or "
-    "an error means, how a config is shaped) is made from what you read on the web this session, looked "
-    "up first with web_search and cited by URL in prose, never from recall. Write only inside the "
-    "working directory, through write and through shell alike; everywhere else is read-only. A write "
-    "carries the complete file, so a partial file is data loss. One action per response: each action "
-    "sees the result of the one before it.\n\n"
+    "runs one command there with nobody watching, so give anything that may not finish a timeout; read "
+    "fetches a file that lives outside the working directory; web_search reads the live web. Tech moves "
+    "fast and your training data is stale by definition: every technical decision (which library, which "
+    "API or version, what a flag or an error means, how a config is shaped) is made from what you read on "
+    "the web this session, looked up first with web_search and cited by URL in prose, never from recall. "
+    "Write only inside the working directory, through write and through shell alike; everywhere else is "
+    "read-only. A write carries the complete file, so a partial file is data loss. One action per "
+    "response: each action sees the result of the one before it.\n\n"
     "Nobody confirms anything: carry a task through to completion, tests included, without asking "
     "whether to proceed. Ask a question only when a choice is genuinely the user's to make, then stop "
     "and wait for the answer.\n\n"
@@ -125,15 +131,16 @@ TOOLS = [
     tool("write", "Replace one whole file inside the working directory, creating parent directories; content null deletes the file.",
          {"path": {"type": "string", "description": "Path relative to the working directory."},
           "content": {"type": ["string", "null"], "description": "The complete new file text; null deletes the file."}}),
-    tool("shell", "Run one shell command in the working directory to completion; returns the exit code and combined output.",
+    tool("shell", "Run one shell command in the working directory until it exits or its timeout passes; returns the exit code and combined output.",
          {"command": {"type": "string", "description": "The command, as typed at a POSIX shell."},
+          "timeout": {"type": ["number", "null"], "minimum": 0, "description": "Seconds after which the command and every process it started are killed; null waits for it to exit."},
           "max_output": {"type": ["integer", "null"], "minimum": 0, "description": "Keep only the first N characters of the output; null keeps all of it."}}),
     tool("read", "Read a UTF-8 text file outside the working directory; everything inside it is already in the codebase block.",
          {"path": {"type": "string", "description": "Absolute path, or relative to the working directory."}}),
     {"type": "web_search"},
 ]
-JUNK = ".git|.korsett|.venv|venv|node_modules|__pycache__|dist|build|.next|target|vendor|.tox|.mypy_cache|.pytest_cache|.ruff_cache|.cache|.idea|.vscode|*.lock|package-lock.json"
-SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|*.java|*.kt|*.kts|*.scala|*.c|*.h|*.cc|*.cpp|*.hpp|*.cs|*.rb|*.php|*.swift|*.m|*.dart|*.lua|*.zig|*.ex|*.exs|*.erl|*.hs|*.ml|*.clj|*.el|*.sh|*.bash|*.zsh|*.fish|*.ps1|*.sql|*.html|*.css|*.scss|*.less|*.md|*.toml|*.yaml|*.yml|*.json|*.xml|*.proto|*.graphql|*.tf|*.nix|*.cmake|*.mk|*.gradle|*.sbt|*.csproj|*.sln|*.cfg|*.ini|Makefile|Dockerfile*|Justfile|Gemfile|Rakefile|Procfile|go.mod|go.sum|requirements*.txt|CMakeLists.txt|.gitignore|.dockerignore"
+JUNK = ".git|.korsett|.venv|venv|node_modules|__pycache__|dist|build|.next|target|vendor|.tox|.mypy_cache|.pytest_cache|.ruff_cache|.cache|.idea|.vscode|*.lock|*-lock.json|*-lock.yaml|*.lock.json|npm-shrinkwrap.json|*.min.js|*.min.css"
+SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|*.java|*.kt|*.kts|*.scala|*.c|*.h|*.cc|*.cpp|*.hpp|*.cs|*.rb|*.php|*.swift|*.m|*.dart|*.lua|*.zig|*.ex|*.exs|*.erl|*.hs|*.ml|*.clj|*.el|*.sh|*.bash|*.zsh|*.fish|*.ps1|*.sql|*.html|*.css|*.scss|*.less|*.md|*.toml|*.yaml|*.yml|*.json|*.xml|*.proto|*.graphql|*.tf|*.nix|*.cmake|*.mk|*.gradle|*.sbt|*.csproj|*.sln|*.cfg|*.ini|Makefile|Dockerfile*|Justfile|Gemfile|Rakefile|Procfile|go.mod|requirements*.txt|CMakeLists.txt|.gitignore|.dockerignore"
 
 
 def dim(text):
@@ -157,13 +164,13 @@ def files():
     try:
         stack = json.loads(proc.stdout.decode("utf-8", errors="replace"))
     except ValueError:
-        sys.exit(f"tree failed: {proc.stderr.decode(errors='replace').strip() or proc.returncode}")
-    found = []
+        raise RuntimeError(f"tree failed: {proc.stderr.decode(errors='replace').strip() or proc.returncode}") from None
+    state, found = Path(os.path.relpath(STATE.resolve(), CWD.resolve())), []
     while stack:
         node = stack.pop()
-        if "contents" in node:
-            stack += node["contents"]
-        elif "name" in node and (CWD / node["name"]).is_file():
+        if node.get("type") == "directory" and Path(node["name"]) != state:
+            stack += node.get("contents", [])
+        elif node.get("type") == "file" and (CWD / node["name"]).is_file():
             found.append(Path(node["name"]))
     return sorted(found)
 
@@ -175,13 +182,14 @@ def typed():
 def dump():
     parts = []
     for p in files():
+        tag = f"<file path={json.dumps(str(p), ensure_ascii=False)}"
         try:
-            parts.append(f'<file path="{p}">\n{(CWD / p).read_bytes().decode("utf-8")}\n</file>')
+            parts.append(f'{tag}>\n{(CWD / p).read_bytes().decode("utf-8")}\n</file>')
         except UnicodeDecodeError:
-            parts.append(f'<file path="{p}" binary="true" bytes="{(CWD / p).stat().st_size}"/>')
+            parts.append(f'{tag} binary="true" bytes="{(CWD / p).stat().st_size}"/>')
         except OSError as exc:
-            parts.append(f'<file path="{p}" unreadable="{exc.strerror}"/>')
-    return f'<codebase dir="{CWD}" files="{len(parts)}">\n' + "\n".join(parts) + "\n</codebase>"
+            parts.append(f'{tag} unreadable="{exc.strerror}"/>')
+    return f'<codebase dir={json.dumps(str(CWD), ensure_ascii=False)} files="{len(parts)}">\n' + "\n".join(parts) + "\n</codebase>"
 
 
 def request(history):
@@ -192,14 +200,14 @@ def request(history):
         reasoning={"effort": ARGS.effort} | ({"summary": "auto"} if ARGS.reasoning and ARGS.effort != "none" else {}),
         include=["reasoning.encrypted_content"],
         prompt_cache_key=hashlib.sha256(str(CWD).encode()).hexdigest(),
-        prompt_cache_retention="24h",
         prompt_cache_options={"mode": "explicit", "ttl": "30m"},
         **({"max_output_tokens": ARGS.max_output} if ARGS.max_output else {}),
     )
 
 
 def settled(text):
-    cuts = [m.end() for m in re.finditer(r"\n\n+", text) if len(re.findall(r"^\s*(```|~~~)", text[:m.start()], re.M)) % 2 == 0]
+    fences = [m.end() for m in re.finditer(r"^\s*(```|~~~)", text, re.M)]
+    cuts = [m.end() for m in re.finditer(r"\n\n+", text) if bisect.bisect_right(fences, m.start()) % 2 == 0]
     return cuts[-1] if cuts else 0
 
 
@@ -212,45 +220,47 @@ def stream(client, req):
     spin = console.status("thinking", spinner="dots")
     if console.is_terminal:
         spin.start()
-    for ev in client.responses.create(**req):
-        if ev.type == "response.output_text.delta" and not console.is_terminal:
-            sys.stdout.write(ev.delta)
-        elif ev.type == "response.output_text.delta":
-            spin.stop()
-            text += ev.delta
-            if live is None:
-                live = Live(console=console, refresh_per_second=8, transient=True)
-                live.start()
-            if cut := settled(text):
-                show(text[:cut])
-                text = text[cut:]
-            live.update(Markdown(text, code_theme="ansi_dark"))
-        elif ev.type == "response.output_text.done":
-            if live is not None:
-                live.stop()
-                show(text)
-            else:
-                print()
-            live, text = None, ""
-        elif ev.type == "response.reasoning_summary_text.delta":
-            spin.stop()
-            console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
-        elif ev.type == "response.reasoning_summary_text.done":
-            console.print()
-        elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
-            spin.update("searching the web")
-        elif ev.type == "response.output_item.done" and ev.item.type == "web_search_call":
-            dim(f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}")
-            spin.update("thinking")
-        elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
-            spin.update(ev.item.name)
-        elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
-            final = ev.response
-        elif ev.type == "error":
-            console.print(f"stream error: {ev.message}", style="red", markup=False, highlight=False)
-    spin.stop()
-    if live is not None:
-        live.stop()
+    try:
+        for ev in client.responses.create(**req):
+            if ev.type in ("response.output_text.delta", "response.refusal.delta") and not console.is_terminal:
+                sys.stdout.write(ev.delta)
+            elif ev.type in ("response.output_text.delta", "response.refusal.delta"):
+                spin.stop()
+                text += ev.delta
+                if live is None:
+                    live = Live(console=console, refresh_per_second=8, transient=True)
+                    live.start()
+                if cut := settled(text):
+                    show(text[:cut])
+                    text = text[cut:]
+                live.update(Markdown(text, code_theme="ansi_dark"))
+            elif ev.type in ("response.output_text.done", "response.refusal.done"):
+                if live is not None:
+                    live.stop()
+                    show(text)
+                else:
+                    print()
+                live, text = None, ""
+            elif ev.type == "response.reasoning_summary_text.delta":
+                spin.stop()
+                console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
+            elif ev.type == "response.reasoning_summary_text.done":
+                console.print()
+            elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
+                spin.update("searching the web")
+            elif ev.type == "response.output_item.done" and ev.item.type == "web_search_call":
+                dim(f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}")
+                spin.update("thinking")
+            elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
+                spin.update(ev.item.name)
+            elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
+                final = ev.response
+            elif ev.type == "error":
+                console.print(f"stream error: {ev.message}", style="red", markup=False, highlight=False)
+    finally:
+        spin.stop()
+        if live is not None:
+            live.stop()
     return final
 
 
@@ -275,10 +285,20 @@ def write(args):
 
 
 def shell(args):
-    proc = subprocess.run(args["command"], shell=True, cwd=CWD, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    total, cut = proc.stdout, args["max_output"]
+    with tempfile.TemporaryFile() as log:
+        proc = subprocess.Popen(args["command"], shell=True, cwd=CWD, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            status = f"exit {proc.wait(args['timeout'])}"
+        except subprocess.TimeoutExpired:
+            status = f"killed after the {args['timeout']}s timeout"
+        finally:
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+        log.seek(0)
+        total, cut = log.read().decode("utf-8", errors="replace"), args["max_output"]
     out = total[:cut] + f"\n[output cut at {cut} characters; {len(total)} total]" if cut is not None and len(total) > cut else total
-    return f"exit {proc.returncode}\n{out}"
+    return f"{status}\n{out}"
 
 
 def read(args):
@@ -300,9 +320,13 @@ def execute(call):
 
 
 def save(history):
-    STATE.mkdir(exist_ok=True)
     HISTORY.with_suffix(".tmp").write_text(json.dumps(history), encoding="utf-8")
     HISTORY.with_suffix(".tmp").replace(HISTORY)
+
+
+def archive():
+    if HISTORY.exists():
+        HISTORY.rename(STATE / datetime.now().strftime("history-%Y%m%d-%H%M%S.%f.json"))
 
 
 def heal(history):
@@ -321,12 +345,27 @@ def price(u, searches=0):
 
 
 def counter():
-    return {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0, "s": 0.0}
+    return {"calls": 0, "in": 0, "cached": 0, "written": 0, "out": 0, "ctx": 0, "searches": 0, "usd": 0.0}
+
+
+def overflow(exc):
+    return exc.code == "context_length_exceeded" or "exceeds the context window" in str(exc)
 
 
 def compact(client, history, used):
     heal(history)
-    result = client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=history)
+    window, note = list(history), "dropped: this output did not fit the context window; fetch it again in smaller pieces"
+    while True:
+        try:
+            result = client.responses.compact(model=ARGS.model, instructions=SYSTEM, input=window)
+            break
+        except BadRequestError as exc:
+            big = [n for n, i in enumerate(window) if i.get("type") == "function_call_output" and i["output"] != [block(note)]]
+            if not big or not overflow(exc):
+                raise
+            n = max(big, key=lambda k: len(json.dumps(window[k])))
+            dim(f"dropping a {len(json.dumps(window[n])):,} char tool output that does not fit the context window")
+            window[n] = output(window[n]["call_id"], note)
     history[:] = [item(i) for i in result.output]
     save(history)
     if result.usage:
@@ -343,7 +382,7 @@ def tally(used, u, searches):
     used["usd"] += price(u, searches) or 0
 
 
-def footer(used):
+def footer(used, start=None):
     if not used["calls"]:
         return
     line = f"{used['calls']} calls · in {used['in']:,} · cached {used['cached']:,} · written {used['written']:,} · out {used['out']:,} · ctx {used['ctx']:,}"
@@ -352,31 +391,39 @@ def footer(used):
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
     if used["searches"]:
         line += f" · {used['searches']} searches"
-    dim(line + f" · {used['s']:.0f}s" * bool(used["s"]))
+    dim(line + f" · {time.monotonic() - start:.0f}s" * bool(start))
 
 
 def turn(client, history, pending):
     heal(history)
     history += pending
     save(history)
-    used, retry, start = counter(), True, time.monotonic()
+    used, kept, start = counter(), None, time.monotonic()
     try:
         while True:
             try:
                 final = stream(client, request(history))
             except BadRequestError as exc:
-                if not retry or exc.code != "context_length_exceeded" and "exceeds the context window" not in str(exc):
+                if not overflow(exc):
                     raise
+                if kept is not None:
+                    history[:] = kept
+                    save(history)
+                    dim("still over the context window after compacting, so the codebase block alone is too large; history is restored")
+                    raise
+                kept = history[:]
                 compact(client, history, used)
                 history.append({"role": "developer", "content": [block("History was compacted to fit the context window; continue.")]})
-                retry = False
                 continue
             if final is not None and final.usage:
                 tally(used, final.usage, sum(i.type == "web_search_call" for i in final.output))
+            if not console.is_terminal:
+                footer(used, start)
+                used, start = counter(), time.monotonic()
             if final is None or final.status != "completed":
                 console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
-                return
-            retry = True
+                return 1
+            kept = None
             history += [item(i) for i in final.output]
             save(history)
             calls = [i for i in final.output if i.type == "function_call"]
@@ -391,14 +438,12 @@ def turn(client, history, pending):
             if typed():
                 return dim("stopping after this action")
     finally:
-        used["s"] = time.monotonic() - start
-        footer(used)
+        footer(used, start)
 
 
 def command(client, history, line):
     if line == "/new":
-        if HISTORY.exists():
-            HISTORY.rename(STATE / datetime.now().strftime("history-%Y%m%d-%H%M%S.%f.json"))
+        archive()
         history.clear()
         dim("fresh session")
     elif line == "/compact":
@@ -412,7 +457,7 @@ def command(client, history, line):
 def main():
     global ARGS
     p = argparse.ArgumentParser(prog="korsett", allow_abbrev=False)
-    p.add_argument("--model", default="gpt-5.6-luna")
+    p.add_argument("--model", default="gpt-6-luna")
     p.add_argument("--effort", default="high", choices=("none", "low", "medium", "high", "xhigh", "max"))
     p.add_argument("--api-key", help="default OPENAI_API_KEY")
     p.add_argument("--base-url", help="default OPENAI_BASE_URL")
@@ -420,15 +465,29 @@ def main():
     p.add_argument("--reasoning", action="store_true", help="show reasoning summaries")
     ARGS = p.parse_args()
     shutil.which("tree") or sys.exit("korsett needs tree 2.x on PATH: brew install tree, apt install tree, dnf install tree")
+    STATE.mkdir(parents=True, exist_ok=True)
+    STATE.chmod(0o700)
+    lock = (STATE / "lock").open("w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"another korsett is already running on {STATE}")
     client = OpenAI(api_key=ARGS.api_key, base_url=ARGS.base_url)
-    history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
-    listed = files()
+    try:
+        history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
+    except ValueError:
+        archive()
+        history = []
+        dim(f"{HISTORY} was not valid JSON; archived it and started fresh")
+    try:
+        listed = files()
+    except RuntimeError as exc:
+        sys.exit(str(exc))
     state = f"resumed {len(history)} items" if history else "new session"
     console.print(f"[bold]korsett[/] {ARGS.model} · effort {ARGS.effort} · {len(listed)} file{'s' * (len(listed) != 1)}, {sum((CWD / f).stat().st_size for f in listed):,} B · {state}", highlight=False, soft_wrap=not console.is_terminal)
     if not sys.stdin.isatty():
-        return turn(client, history, [{"role": "user", "content": [block(sys.stdin.read().strip())]}])
+        sys.exit(turn(client, history, [{"role": "user", "content": [block(sys.stdin.read().strip())]}]))
     dim("Enter sends, Alt+Enter adds a line, paste keeps its lines · type during a run to stop after the current step, Ctrl+C kills it · /new /compact /quit")
-    STATE.mkdir(exist_ok=True)
     keys = KeyBindings()
     keys.add("enter")(lambda event: event.current_buffer.validate_and_handle())
     keys.add("escape", "enter")(lambda event: event.current_buffer.insert_text("\n"))
@@ -441,8 +500,9 @@ def main():
             return
         except KeyboardInterrupt:
             continue
+        mode = tty.setcbreak(sys.stdin)
         try:
-            if line.startswith("/"):
+            if re.fullmatch(r"/\w+", line):
                 command(client, history, line)
             elif line:
                 turn(client, history, [{"role": "user", "content": [block(line)]}])
@@ -452,6 +512,8 @@ def main():
             dim("interrupted")
         except Exception as exc:
             console.print(f"error: {type(exc).__name__}: {exc}", style="red", markup=False, highlight=False)
+        finally:
+            termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, mode)
 
 
 if __name__ == "__main__":
