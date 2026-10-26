@@ -41,10 +41,10 @@ HISTORY = STATE / "history.json"
 ARGS = argparse.Namespace()
 TOTAL = {"usd": 0.0}
 console = Console()
-# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-10-01
-PRICES = {"gpt-6-luna": (0.10, 0.01, 0.125, 0.50), "gpt-6-sol": (2.00, 0.20, 2.50, 10.00), "gpt-6-astra": (10.00, 1.00, 12.50, 50.00), "gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
+# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-10-26
+PRICES = {"gpt-6-luna": (0.10, 0.01, 0.125, 0.50), "gpt-6-sol": (2.00, 0.20, 2.50, 10.00), "gpt-6.1-sol": (2.00, 0.10, 2.50, 10.00), "gpt-6-astra": (10.00, 1.00, 12.50, 50.00), "gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
 # the same four rates once a request passes 272K input tokens, and $10 per 1k web searches; same source
-LONG = {"gpt-6-luna": (0.20, 0.02, 0.25, 0.75), "gpt-6-sol": (4.00, 0.40, 5.00, 15.00), "gpt-6-astra": (20.00, 2.00, 25.00, 75.00), "gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
+LONG = {"gpt-6-luna": (0.20, 0.02, 0.25, 0.75), "gpt-6-sol": (4.00, 0.40, 5.00, 15.00), "gpt-6.1-sol": (4.00, 0.20, 5.00, 15.00), "gpt-6-astra": (20.00, 2.00, 25.00, 75.00), "gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
 LONG_CONTEXT, WEB_SEARCH = 272_000, 10.00 / 1000
 
 MODULES = (
@@ -218,8 +218,13 @@ def show(text):
 def stream(client, req):
     final, text, live = None, "", None
     spin = console.status("thinking", spinner="dots")
-    if console.is_terminal:
-        spin.start()
+
+    def busy(label):
+        spin.update(label)
+        if console.is_terminal:
+            spin.start()
+
+    busy("thinking")
     try:
         for ev in client.responses.create(**req):
             if ev.type in ("response.output_text.delta", "response.refusal.delta") and not console.is_terminal:
@@ -246,13 +251,14 @@ def stream(client, req):
                 console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
             elif ev.type == "response.reasoning_summary_text.done":
                 console.print()
+                busy("thinking")
             elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
-                spin.update("searching the web")
+                busy("searching the web")
             elif ev.type == "response.output_item.done" and ev.item.type == "web_search_call":
                 dim(f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}")
-                spin.update("thinking")
+                busy("thinking")
             elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
-                spin.update(ev.item.name)
+                busy(ev.item.name)
             elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
                 final = ev.response
             elif ev.type == "error":
@@ -391,7 +397,7 @@ def footer(used, start=None):
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
     if used["searches"]:
         line += f" · {used['searches']} searches"
-    dim(line + f" · {time.monotonic() - start:.0f}s" * bool(start))
+    dim(line + (f" · {time.monotonic() - start:.0f}s" if start else ""))
 
 
 def turn(client, history, pending):

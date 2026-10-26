@@ -71,4 +71,4 @@ price, so the budget goes to the one part that changes. a 50k token codebase
 runs about half a cent a call on luna. the measurements, and a terminal-bench 2.1
 adapter to produce more of them, are in [bench/README.md](bench/README.md).
 
-520 lines of python. read the whole thing in ten minutes.
+526 lines of python. read the whole thing in ten minutes.
