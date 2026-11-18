@@ -3,8 +3,6 @@
 # requires-python = ">=3.12"
 # dependencies = ["openai>=3.8", "rich>=14", "prompt_toolkit>=3.0"]
 # ///
-from __future__ import annotations
-
 import argparse
 import bisect
 import difflib
@@ -41,10 +39,17 @@ HISTORY = STATE / "history.json"
 ARGS = argparse.Namespace()
 TOTAL = {"usd": 0.0}
 console = Console()
-# USD per 1M tokens: uncached input, cached input, cache write, output; developers.openai.com, verified 2026-10-26
-PRICES = {"gpt-6-luna": (0.10, 0.01, 0.125, 0.50), "gpt-6-sol": (2.00, 0.20, 2.50, 10.00), "gpt-6.1-sol": (2.00, 0.10, 2.50, 10.00), "gpt-6-astra": (10.00, 1.00, 12.50, 50.00), "gpt-5.6-luna": (0.20, 0.02, 0.25, 1.20), "gpt-5.6-terra": (2.00, 0.20, 2.50, 12.00), "gpt-5.6-sol": (4.00, 0.40, 5.00, 20.00)}
-# the same four rates once a request passes 272K input tokens, and $10 per 1k web searches; same source
-LONG = {"gpt-6-luna": (0.20, 0.02, 0.25, 0.75), "gpt-6-sol": (4.00, 0.40, 5.00, 15.00), "gpt-6.1-sol": (4.00, 0.20, 5.00, 15.00), "gpt-6-astra": (20.00, 2.00, 25.00, 75.00), "gpt-5.6-luna": (0.40, 0.04, 0.50, 1.80), "gpt-5.6-terra": (4.00, 0.40, 5.00, 18.00), "gpt-5.6-sol": (8.00, 0.80, 10.00, 30.00)}
+# USD per 1M tokens: uncached input, cached input, cache write, output, up to 272K input tokens and past it; developers.openai.com, verified 2026-10-26
+PRICES = {
+    "gpt-6-luna": ((0.10, 0.01, 0.125, 0.50), (0.20, 0.02, 0.25, 0.75)),
+    "gpt-6-sol": ((2.00, 0.20, 2.50, 10.00), (4.00, 0.40, 5.00, 15.00)),
+    "gpt-6.1-sol": ((2.00, 0.10, 2.50, 10.00), (4.00, 0.20, 5.00, 15.00)),
+    "gpt-6-astra": ((10.00, 1.00, 12.50, 50.00), (20.00, 2.00, 25.00, 75.00)),
+    "gpt-5.6-luna": ((0.20, 0.02, 0.25, 1.20), (0.40, 0.04, 0.50, 1.80)),
+    "gpt-5.6-terra": ((2.00, 0.20, 2.50, 12.00), (4.00, 0.40, 5.00, 18.00)),
+    "gpt-5.6-sol": ((4.00, 0.40, 5.00, 20.00), (8.00, 0.80, 10.00, 30.00)),
+}
+# the input size where the second tier starts, and $10 per 1k web searches; same source
 LONG_CONTEXT, WEB_SEARCH = 272_000, 10.00 / 1000
 
 MODULES = (
@@ -340,13 +345,11 @@ def heal(history):
         history.append(output(history[-1]["call_id"], "interrupted: this call may or may not have run, its result was lost"))
 
 
-def price(u, searches=0):
+def price(inp, cached, written, out, searches):
     if ARGS.model not in PRICES:
-        return None
-    d = getattr(u, "input_tokens_details", None)
-    inp, out = getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0
-    cached, written = getattr(d, "cached_tokens", 0) or 0, getattr(d, "cache_write_tokens", 0) or 0
-    p_in, p_cached, p_write, p_out = (LONG if inp > LONG_CONTEXT else PRICES)[ARGS.model]
+        return 0.0
+    short, long = PRICES[ARGS.model]
+    p_in, p_cached, p_write, p_out = long if inp > LONG_CONTEXT else short
     return ((inp - cached - written) * p_in + cached * p_cached + written * p_write + out * p_out) / 1e6 + searches * WEB_SEARCH
 
 
@@ -382,10 +385,13 @@ def compact(client, history, used):
 
 def tally(used, u, searches):
     d = getattr(u, "input_tokens_details", None)
-    for key, n in (("calls", 1), ("in", getattr(u, "input_tokens", 0)), ("cached", getattr(d, "cached_tokens", 0)), ("written", getattr(d, "cache_write_tokens", 0)), ("out", getattr(u, "output_tokens", 0)), ("searches", searches)):
-        used[key] += n or 0
+    inp, out = getattr(u, "input_tokens", 0) or 0, getattr(u, "output_tokens", 0) or 0
+    cached, written = getattr(d, "cached_tokens", 0) or 0, getattr(d, "cache_write_tokens", 0) or 0
+    usd = price(inp, cached, written, out, searches)
+    for key, n in (("calls", 1), ("in", inp), ("cached", cached), ("written", written), ("out", out), ("searches", searches), ("usd", usd)):
+        used[key] += n
     used["ctx"] = getattr(u, "total_tokens", 0) or 0
-    used["usd"] += price(u, searches) or 0
+    TOTAL["usd"] += usd
 
 
 def footer(used, start=None):
@@ -393,7 +399,6 @@ def footer(used, start=None):
         return
     line = f"{used['calls']} calls · in {used['in']:,} · cached {used['cached']:,} · written {used['written']:,} · out {used['out']:,} · ctx {used['ctx']:,}"
     if ARGS.model in PRICES:
-        TOTAL["usd"] += used["usd"]
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
     if used["searches"]:
         line += f" · {used['searches']} searches"

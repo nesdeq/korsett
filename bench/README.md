@@ -8,6 +8,7 @@ SWE-bench Verified and Pro are out. korsett sends the whole codebase on every ca
 - `usage.py`: parses those usage lines, dollars included (korsett prices the gpt-6 and gpt-5.6 families itself).
 - `measure.py`: `uv run bench/measure.py <dir|owner/repo|owner/repo@sha>...` prints files, bytes and o200k tokens of korsett's dump, to check a task fits before paying for it.
 - `selftest.py`: offline checks of the adapter and the usage parser; `uv run bench/selftest.py` after `uv sync`.
+- `selftest_footer.py`: offline check that the usage lines korsett prints parse back through `usage.py` to the same tokens and dollars; `uv run bench/selftest_footer.py`.
 
 ## Running it
 
