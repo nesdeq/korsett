@@ -4,6 +4,7 @@
 # dependencies = ["openai>=3.8", "rich>=14", "prompt_toolkit>=3.0"]
 # ///
 import argparse
+import asyncio
 import bisect
 import difflib
 import fcntl
@@ -11,34 +12,52 @@ import hashlib
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import termios
+import threading
 import time
-import tty
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from openai import BadRequestError, OpenAI
 from prompt_toolkit import PromptSession
+from prompt_toolkit.cursor_shapes import CursorShape
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.patch_stdout import patch_stdout
+from rich.cells import cell_len
 from rich.console import Console
 from rich.live import Live
 from rich.markdown import Markdown
+from rich.padding import Padding
 from rich.syntax import Syntax
 from rich.text import Text
+from rich.theme import Theme
 
 CWD = Path.cwd()
-STATE = Path(os.environ.get("KORSETT_STATE") or CWD / ".korsett")
-HISTORY = STATE / "history.json"
+STATE_DIR = Path(os.environ.get("KORSETT_STATE") or CWD / ".korsett")
+HISTORY = STATE_DIR / "history.json"
 ARGS = argparse.Namespace()
 TOTAL = {"usd": 0.0}
-console = Console()
+# phosphor amber on black: one accent, one faint tone, one rule tone, and green and red only where they mean something
+AMBER, DEEP, CREAM, FAINT, RULE, GREEN, RED = "#ffb000", "#c98a00", "#e8dcc0", "#8a7a52", "#4a4128", "#9bbf6a", "#e0705a"
+THEME = Theme({
+    "markdown.code": f"bold {AMBER}", "markdown.code_block": CREAM, "markdown.h1": f"bold {AMBER}", "markdown.h2": f"bold {AMBER}",
+    "markdown.h3": f"bold {AMBER}", "markdown.h4": AMBER, "markdown.h5": AMBER, "markdown.h6": AMBER, "markdown.link": f"underline {AMBER}",
+    "markdown.link_url": f"underline {FAINT}", "markdown.item.bullet": AMBER, "markdown.item.number": AMBER, "markdown.block_quote": FAINT,
+    "markdown.hr": RULE,
+})
+console = Console(force_terminal=True if sys.stdout.isatty() else None, theme=THEME)
+# interactive mode: the prompt stays pinned at the bottom while turns run in a worker thread and print above it
+INTERACTIVE = False
+STOP, ABORT = threading.Event(), threading.Event()
+STATE = {"busy": False, "label": "", "since": 0.0}
+LAST = {}
+WORDMARK = (("█▄▀ █▀█ █▀█ █▀▀ █▀▀ ▀█▀ ▀█▀", AMBER), ("█ █ █▄█ █▀▄ ▄▄█ ██▄  █   █ ", DEEP))
 # USD per 1M tokens: uncached input, cached input, cache write, output, up to 272K input tokens and past it; developers.openai.com, verified 2026-10-26
 PRICES = {
     "gpt-6-luna": ((0.10, 0.01, 0.125, 0.50), (0.20, 0.02, 0.25, 0.75)),
@@ -149,7 +168,65 @@ SOURCE = "*.py|*.pyi|*.js|*.mjs|*.cjs|*.ts|*.tsx|*.jsx|*.vue|*.svelte|*.go|*.rs|
 
 
 def dim(text):
-    console.print(text, style="dim", markup=False, highlight=False, soft_wrap=not console.is_terminal)
+    console.print(text, style=FAINT, markup=False, highlight=False, soft_wrap=not console.is_terminal)
+
+
+def md(text):
+    return Padding(Markdown(text, code_theme="ansi_dark"), (0, 0, 0, 2)) if console.is_terminal else Markdown(text, code_theme="ansi_dark")
+
+
+def warn(text, symbol="✗", style=RED):
+    console.print(Text(f"  {symbol} {text}", style=style) if console.is_terminal else text, markup=False, highlight=False, soft_wrap=True)
+
+
+def tok(n):
+    return f"{n / 1000:.1f}k" if n >= 10_000 else f"{n:,}"
+
+
+def bar(fraction, cells=10):
+    filled = round(fraction * cells)
+    return Text.assemble(("▰" * filled, AMBER), ("▱" * (cells - filled), RULE))
+
+
+def scanner(cells=8):
+    span = 2 * (cells - 1)
+    pos = int(time.time() * 12) % span
+    pos = span - pos if pos >= cells else pos
+    return "".join("█▓▒"[abs(i - pos)] if abs(i - pos) < 3 else "·" for i in range(cells))
+
+
+def row(left, right):
+    width = console.width - 1
+    left.truncate(max(width - right.cell_len - 4, 1), overflow="ellipsis")
+    line = left.copy()
+    line.append(" " + "·" * max(width - left.cell_len - right.cell_len - 2, 0) + " ", style=RULE)
+    line.append_text(right)
+    return line
+
+
+def tool_row(verb, arg, right=None, style=AMBER, bullet="●"):
+    left = Text.assemble((f"  {bullet} ", style), (f"{verb:<7}", f"bold {style}"), (arg, RED if style == RED else CREAM), no_wrap=True)
+    return row(left, right) if right is not None else left
+
+
+def show_diff(rows):
+    for line in rows[:80]:
+        style = GREEN if line[:1] == "+" else RED if line[:1] == "-" else f"dim {AMBER}" if line.startswith("@@") else FAINT
+        console.print(Text.assemble(("    │ ", RULE), (line, style), no_wrap=True, overflow="ellipsis"), highlight=False)
+    if len(rows) > 80:
+        console.print(Text.assemble(("    │ ", RULE), (f"… {len(rows) - 80} more lines", FAINT)), highlight=False)
+
+
+def banner(files, size, state):
+    console.print()
+    for line, color in WORDMARK:
+        console.print(Text("  " + line, style=f"bold {color}"))
+    console.print(Text("  the whole codebase, on every call", style=FAINT), "")
+    for key, value in (("model", ARGS.model), ("effort", ARGS.effort), ("files", f"{files} · {size:,} B"), ("session", state), ("dir", str(CWD).replace(str(Path.home()), "~", 1))):
+        console.print(Text.assemble((f"  {key:<8}", FAINT), (value, CREAM)), highlight=False)
+    console.print()
+    if sys.stdin.isatty():
+        console.print("\n" * max(shutil.get_terminal_size().lines - 14, 0), end="")
 
 
 def block(text):
@@ -170,7 +247,7 @@ def files():
         stack = json.loads(proc.stdout.decode("utf-8", errors="replace"))
     except ValueError:
         raise RuntimeError(f"tree failed: {proc.stderr.decode(errors='replace').strip() or proc.returncode}") from None
-    state, found = Path(os.path.relpath(STATE.resolve(), CWD.resolve())), []
+    state, found = Path(os.path.relpath(STATE_DIR.resolve(), CWD.resolve())), []
     while stack:
         node = stack.pop()
         if node.get("type") == "directory" and Path(node["name"]) != state:
@@ -181,7 +258,31 @@ def files():
 
 
 def typed():
-    return sys.stdin.isatty() and bool(select.select([sys.stdin], [], [], 0)[0])
+    return STOP.is_set()
+
+
+class Pill:
+    def update(self, label):
+        STATE["label"] = label
+
+    def start(self):
+        pass
+
+    def stop(self):
+        STATE["label"] = ""
+
+
+@contextmanager
+def working(label):
+    if INTERACTIVE:
+        STATE["label"] = label
+        try:
+            yield
+        finally:
+            STATE["label"] = ""
+    else:
+        with console.status(Text(label, no_wrap=True, overflow="ellipsis"), spinner="dots", spinner_style=AMBER):
+            yield
 
 
 def dump():
@@ -217,12 +318,12 @@ def settled(text):
 
 
 def show(text):
-    console.print(Markdown(text, code_theme="ansi_dark"), "")
+    console.print(md(text), "")
 
 
 def stream(client, req):
     final, text, live = None, "", None
-    spin = console.status("thinking", spinner="dots")
+    spin = Pill() if INTERACTIVE else console.status("thinking", spinner="dots", spinner_style=AMBER)
 
     def busy(label):
         spin.update(label)
@@ -232,42 +333,52 @@ def stream(client, req):
     busy("thinking")
     try:
         for ev in client.responses.create(**req):
+            if ABORT.is_set():
+                raise KeyboardInterrupt
             if ev.type in ("response.output_text.delta", "response.refusal.delta") and not console.is_terminal:
                 sys.stdout.write(ev.delta)
             elif ev.type in ("response.output_text.delta", "response.refusal.delta"):
                 spin.stop()
                 text += ev.delta
-                if live is None:
+                if live is None and not INTERACTIVE:
                     live = Live(console=console, refresh_per_second=8, transient=True)
                     live.start()
                 if cut := settled(text):
                     show(text[:cut])
                     text = text[cut:]
-                live.update(Markdown(text, code_theme="ansi_dark"))
+                if live is not None:
+                    live.update(md(text))
             elif ev.type in ("response.output_text.done", "response.refusal.done"):
                 if live is not None:
                     live.stop()
                     show(text)
+                elif INTERACTIVE:
+                    text.strip() and show(text)
                 else:
                     print()
                 live, text = None, ""
             elif ev.type == "response.reasoning_summary_text.delta":
                 spin.stop()
-                console.print(ev.delta, style="dim italic", end="", markup=False, highlight=False, soft_wrap=True)
+                console.print(ev.delta, style=f"italic {FAINT}", end="", markup=False, highlight=False, soft_wrap=True)
             elif ev.type == "response.reasoning_summary_text.done":
                 console.print()
                 busy("thinking")
             elif ev.type == "response.output_item.added" and ev.item.type == "web_search_call":
                 busy("searching the web")
             elif ev.type == "response.output_item.done" and ev.item.type == "web_search_call":
-                dim(f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}")
+                what = f"{ev.item.action.type} {getattr(ev.item.action, 'query', None) or getattr(ev.item.action, 'url', None) or ' '.join(getattr(ev.item.action, 'queries', None) or [])}"
+                if console.is_terminal:
+                    verb, _, arg = what.partition(" ")
+                    console.print(tool_row(verb.replace("open_page", "open")[:7], arg), highlight=False)
+                else:
+                    dim(what)
                 busy("thinking")
             elif ev.type == "response.output_item.added" and ev.item.type == "function_call":
                 busy(ev.item.name)
             elif ev.type in ("response.completed", "response.incomplete", "response.failed"):
                 final = ev.response
             elif ev.type == "error":
-                console.print(f"stream error: {ev.message}", style="red", markup=False, highlight=False)
+                warn(f"stream error: {ev.message}")
     finally:
         spin.stop()
         if live is not None:
@@ -288,7 +399,11 @@ def write(args):
         target.write_bytes(new.encode("utf-8"))
     lines = lambda text: (text if text.endswith("\n") or not text else text + "\n").splitlines(True)  # noqa: E731
     diff = "".join(difflib.unified_diff(lines(old), lines(new), f"a/{args['path']}", f"b/{args['path']}"))
-    console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
+    if console.is_terminal:
+        rows = [line for line in diff.splitlines() if not line.startswith(("---", "+++"))]
+        LAST["diff"] = (sum(line.startswith("+") for line in rows), sum(line.startswith("-") for line in rows), rows)
+    else:
+        console.print(Syntax(diff, "diff", theme="ansi_dark", background_color="default", word_wrap=True))
     if args["content"] is None:
         return "deleted"
     hidden = target.relative_to(CWD.resolve()) not in files()
@@ -298,10 +413,17 @@ def write(args):
 def shell(args):
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen(args["command"], shell=True, cwd=CWD, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        deadline = None if args["timeout"] is None else time.monotonic() + args["timeout"]
+        status = None
         try:
-            status = f"exit {proc.wait(args['timeout'])}"
-        except subprocess.TimeoutExpired:
-            status = f"killed after the {args['timeout']}s timeout"
+            while status is None:
+                try:
+                    status = f"exit {proc.wait(0.2)}"
+                except subprocess.TimeoutExpired:
+                    if ABORT.is_set():
+                        raise KeyboardInterrupt from None
+                    if deadline is not None and time.monotonic() >= deadline:
+                        status = f"killed after the {args['timeout']}s timeout"
         finally:
             if proc.returncode is None:
                 os.killpg(proc.pid, signal.SIGKILL)
@@ -318,15 +440,31 @@ def read(args):
 
 def execute(call):
     start, label = time.monotonic(), call.name
+    LAST.pop("diff", None)
     try:
         args = json.loads(call.arguments)
         label += " " + next(iter((args.get("path") or args.get("command") or "").splitlines()), "")
-        with console.status(Text(label, no_wrap=True, overflow="ellipsis"), spinner="dots"):
+        with working(label):
             result = {"write": write, "shell": shell, "read": read}[call.name](args)
         note = f"{len(result):,} chars" if call.name == "read" else result.split("\n", 1)[0]
     except Exception as exc:
         result = note = f"error: {type(exc).__name__}: {exc}"
-    console.print(f"{label} · {note} · {time.monotonic() - start:.1f}s", style="red" if note.startswith("error") else "dim", markup=False, highlight=False, soft_wrap=not console.is_terminal)
+    secs, failed, diff = time.monotonic() - start, note.startswith("error"), LAST.pop("diff", None)
+    if console.is_terminal:
+        right = Text()
+        if failed:
+            right.append(note.removeprefix("error: ")[:48], style=RED)
+        elif diff:
+            right.append(f"+{diff[0]}", style=GREEN)
+            right.append(f" −{diff[1]}", style=RED)
+        else:
+            right.append(note, style=RED if note.startswith(("exit ", "killed")) and note != "exit 0" else FAINT)
+        right.append(f"  {secs:.1f}s", style=FAINT)
+        console.print(tool_row(call.name, label.partition(" ")[2], right, RED if failed else AMBER, "✗" if failed else "●"), highlight=False)
+        if diff and not failed:
+            show_diff(diff[2])
+    else:
+        console.print(f"{label} · {note} · {secs:.1f}s", style="red" if failed else "dim", markup=False, highlight=False, soft_wrap=True)
     return output(call.call_id, result)
 
 
@@ -337,7 +475,7 @@ def save(history):
 
 def archive():
     if HISTORY.exists():
-        HISTORY.rename(STATE / datetime.now().strftime("history-%Y%m%d-%H%M%S.%f.json"))
+        HISTORY.rename(STATE_DIR / datetime.now().strftime("history-%Y%m%d-%H%M%S.%f.json"))
 
 
 def heal(history):
@@ -397,6 +535,25 @@ def tally(used, u, searches):
 def footer(used, start=None):
     if not used["calls"]:
         return
+    if console.is_terminal:
+        t = Text("  └ ", style=RULE)
+        t.append(f"{used['calls']} call{'s' * (used['calls'] != 1)}", style=CREAM)
+        for label, value in (("in", tok(used["in"])), ("out", tok(used["out"]))):
+            t.append(f"   {label} ", style=FAINT)
+            t.append(value, style=CREAM)
+        if used["in"]:
+            t.append("   cache ", style=FAINT)
+            t.append_text(bar(used["cached"] / used["in"]))
+            t.append(f" {used['cached'] / used['in']:.0%}", style=CREAM)
+        if ARGS.model in PRICES:
+            t.append(f"   ${used['usd']:.4f}", style=f"bold {AMBER}")
+            t.append(f"  session ${TOTAL['usd']:.4f}", style=FAINT)
+        if used["searches"]:
+            t.append(f"   {used['searches']} search{'es' * (used['searches'] != 1)}", style=FAINT)
+        if start:
+            t.append(f"   {time.monotonic() - start:.0f}s", style=FAINT)
+        console.print(t, "", highlight=False)
+        return
     line = f"{used['calls']} calls · in {used['in']:,} · cached {used['cached']:,} · written {used['written']:,} · out {used['out']:,} · ctx {used['ctx']:,}"
     if ARGS.model in PRICES:
         line += f" · ${used['usd']:.4f} · session ${TOTAL['usd']:.4f}"
@@ -432,7 +589,7 @@ def turn(client, history, pending):
                 footer(used, start)
                 used, start = counter(), time.monotonic()
             if final is None or final.status != "completed":
-                console.print(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}", style="red", markup=False, highlight=False)
+                warn(f"response {getattr(final, 'status', 'lost')}: {getattr(final, 'incomplete_details', None) or getattr(final, 'error', '')}")
                 return 1
             kept = None
             history += [item(i) for i in final.output]
@@ -465,6 +622,88 @@ def command(client, history, line):
         dim("commands: /new /compact /quit")
 
 
+def handle(client, history, line):
+    try:
+        if re.fullmatch(r"/\w+", line):
+            command(client, history, line)
+        elif line:
+            turn(client, history, [{"role": "user", "content": [block(line)]}])
+    except EOFError:
+        pass
+    except KeyboardInterrupt:
+        warn("interrupted", "⚠", AMBER)
+    except Exception as exc:
+        warn(f"error: {type(exc).__name__}: {exc}")
+
+
+def message():
+    cols = shutil.get_terminal_size().columns - 1
+    if STATE["busy"]:
+        left = [(AMBER, f" {scanner()} "), (CREAM, (STATE["label"] or "working")[:max(cols - 30, 8)]), (FAINT, f"  {time.monotonic() - STATE['since']:.0f}s ")]
+    else:
+        left = [(AMBER, " ▪ "), (CREAM, ARGS.model), (FAINT, f" · effort {ARGS.effort}" + (f" · session ${TOTAL['usd']:.4f}" if ARGS.model in PRICES else "") + " ")]
+    fill = max(cols - 2 - sum(cell_len(t) for _, t in left), 1)
+    return [(f"fg:{RULE}", "──")] + [(f"fg:{c}", t) for c, t in left] + [(f"fg:{RULE}", "─" * fill + "\n"), (f"bold fg:{AMBER}", "❯ ")]
+
+
+def hint():
+    return [(f"fg:{RULE}", "type to queue it after this step · ^C aborts" if STATE["busy"] else "describe a task    ⏎ send   ⌥⏎ new line   /new /compact /quit")]
+
+
+async def repl(client, history):
+    global INTERACTIVE
+    INTERACTIVE = True
+    keys = KeyBindings()
+    keys.add("enter")(lambda event: event.current_buffer.validate_and_handle())
+    keys.add("escape", "enter")(lambda event: event.current_buffer.insert_text("\n"))
+
+    @keys.add("c-c")
+    def _(event):
+        if STATE["busy"]:
+            ABORT.set()
+            STOP.set()
+        else:
+            event.current_buffer.reset()
+
+    session = PromptSession(history=FileHistory(str(STATE_DIR / "input")), multiline=True, key_bindings=keys, prompt_continuation=[(f"fg:{RULE}", "· ")],
+                            refresh_interval=0.08, cursor=CursorShape.BLINKING_BLOCK, placeholder=hint)
+    queue = asyncio.Queue()
+
+    async def worker():
+        while True:
+            line = await queue.get()
+            STOP.clear()
+            ABORT.clear()
+            STATE["busy"], STATE["since"] = True, time.monotonic()
+            try:
+                await asyncio.to_thread(handle, client, history, line)
+            finally:
+                STATE["busy"], STATE["label"] = False, ""
+
+    task = asyncio.create_task(worker())
+    with patch_stdout(raw=True):
+        while True:
+            try:
+                line = (await session.prompt_async(message)).strip()
+            except EOFError:
+                break
+            except KeyboardInterrupt:
+                continue
+            if line in ("/quit", "/exit"):
+                break
+            if line:
+                if STATE["busy"]:
+                    STOP.set()
+                queue.put_nowait(line)
+        ABORT.set()
+        STOP.set()
+        for _ in range(100):
+            if not STATE["busy"]:
+                break
+            await asyncio.sleep(0.1)
+    task.cancel()
+
+
 def main():
     global ARGS
     p = argparse.ArgumentParser(prog="korsett", allow_abbrev=False)
@@ -476,13 +715,13 @@ def main():
     p.add_argument("--reasoning", action="store_true", help="show reasoning summaries")
     ARGS = p.parse_args()
     shutil.which("tree") or sys.exit("korsett needs tree 2.x on PATH: brew install tree, apt install tree, dnf install tree")
-    STATE.mkdir(parents=True, exist_ok=True)
-    STATE.chmod(0o700)
-    lock = (STATE / "lock").open("w")
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.chmod(0o700)
+    lock = (STATE_DIR / "lock").open("w")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        sys.exit(f"another korsett is already running on {STATE}")
+        sys.exit(f"another korsett is already running on {STATE_DIR}")
     client = OpenAI(api_key=ARGS.api_key, base_url=ARGS.base_url)
     try:
         history = json.loads(HISTORY.read_text(encoding="utf-8")) if HISTORY.exists() else []
@@ -495,36 +734,14 @@ def main():
     except RuntimeError as exc:
         sys.exit(str(exc))
     state = f"resumed {len(history)} items" if history else "new session"
-    console.print(f"[bold]korsett[/] {ARGS.model} · effort {ARGS.effort} · {len(listed)} file{'s' * (len(listed) != 1)}, {sum((CWD / f).stat().st_size for f in listed):,} B · {state}", highlight=False, soft_wrap=not console.is_terminal)
+    size = sum((CWD / f).stat().st_size for f in listed)
+    if console.is_terminal:
+        banner(len(listed), size, state)
+    else:
+        console.print(f"[bold]korsett[/] {ARGS.model} · effort {ARGS.effort} · {len(listed)} file{'s' * (len(listed) != 1)}, {size:,} B · {state}", highlight=False, soft_wrap=True)
     if not sys.stdin.isatty():
         sys.exit(turn(client, history, [{"role": "user", "content": [block(sys.stdin.read().strip())]}]))
-    dim("Enter sends, Alt+Enter adds a line, paste keeps its lines · type during a run to stop after the current step, Ctrl+C kills it · /new /compact /quit")
-    keys = KeyBindings()
-    keys.add("enter")(lambda event: event.current_buffer.validate_and_handle())
-    keys.add("escape", "enter")(lambda event: event.current_buffer.insert_text("\n"))
-    session = PromptSession(history=FileHistory(str(STATE / "input")), multiline=True, key_bindings=keys, prompt_continuation="  ")
-    while True:
-        console.rule(style="dim")
-        try:
-            line = session.prompt([("bold ansigreen", "❯ ")]).strip()
-        except EOFError:
-            return
-        except KeyboardInterrupt:
-            continue
-        mode = tty.setcbreak(sys.stdin)
-        try:
-            if re.fullmatch(r"/\w+", line):
-                command(client, history, line)
-            elif line:
-                turn(client, history, [{"role": "user", "content": [block(line)]}])
-        except EOFError:
-            return
-        except KeyboardInterrupt:
-            dim("interrupted")
-        except Exception as exc:
-            console.print(f"error: {type(exc).__name__}: {exc}", style="red", markup=False, highlight=False)
-        finally:
-            termios.tcsetattr(sys.stdin, termios.TCSAFLUSH, mode)
+    asyncio.run(repl(client, history))
 
 
 if __name__ == "__main__":
